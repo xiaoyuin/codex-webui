@@ -264,10 +264,29 @@ function renderPermissionMenu(){const list=$('#permissionOptions');if(!list)retu
 function syncPermissionSettings(){const autoRow=$('#settingsAutoReviewRow'),autoToggle=$('#settingsAutoReviewToggle'),fullToggle=$('#settingsFullAccessToggle');if(autoRow)autoRow.hidden=true;if(autoToggle)autoToggle.checked=autoReviewSupported();if(fullToggle)fullToggle.checked=state.permissionVisibility.fullAccess;syncTaskNotifySettings()}
 const TASK_NOTIFY_STORAGE_KEY='codex-webui-task-notify';
 function taskNotifyEnabled(){return localStorage.getItem(TASK_NOTIFY_STORAGE_KEY)!=='false'}
-function syncTaskNotifySettings(){const toggle=$('#settingsTaskNotifyToggle');if(toggle)toggle.checked=taskNotifyEnabled()&&Notification.permission!=='denied'}
-async function setTaskNotifyEnabled(enabled){const on=Boolean(enabled);localStorage.setItem(TASK_NOTIFY_STORAGE_KEY,String(on));if(on&&'Notification'in window&&Notification.permission==='default'){try{await Notification.requestPermission()}catch{}}syncTaskNotifySettings();if(on&&Notification.permission==='denied')toast(t('Browser notifications are blocked'))}
-function maybeNotifyTaskCompleted(p){if(!taskNotifyEnabled())return;if(!('Notification'in window)||Notification.permission!=='granted')return;if(document.hasFocus()&&!document.hidden)return;const thread=state.threads.find(x=>x.id===p.threadId),title=thread?.name||t('Task completed');try{new Notification(t('Task completed'),{body:title,tag:`codex-turn-${p.turn?.id||Date.now()}`})}catch{}}
-function requestTaskNotifyPermission(){if(taskNotifyEnabled()&&'Notification'in window&&Notification.permission==='default')Notification.requestPermission().catch(()=>{})}
+// Browser notifications are optional, including inside iOS browser tabs.
+function taskNotifyPermission(){
+  try{return window.Notification?.permission ?? null}catch{return null}
+}
+function syncTaskNotifySettings(){
+  const toggle=$('#settingsTaskNotifyToggle'),permission=taskNotifyPermission();
+  if(!toggle)return;
+  toggle.disabled=permission===null;
+  toggle.checked=!toggle.disabled&&permission!=='denied'&&taskNotifyEnabled();
+}
+async function setTaskNotifyEnabled(enabled){
+  if(taskNotifyPermission()===null){syncTaskNotifySettings();return}
+  const on=Boolean(enabled);
+  localStorage.setItem(TASK_NOTIFY_STORAGE_KEY,String(on));
+  if(on)await requestTaskNotifyPermission();
+  syncTaskNotifySettings();
+  if(on&&taskNotifyPermission()==='denied')toast(t('Browser notifications are blocked'));
+}
+function maybeNotifyTaskCompleted(p){if(!taskNotifyEnabled()||taskNotifyPermission()!=='granted')return;if(document.hasFocus()&&!document.hidden)return;const thread=state.threads.find(x=>x.id===p.threadId),title=thread?.name||t('Task completed');try{new window.Notification(t('Task completed'),{body:title,tag:`codex-turn-${p.turn?.id||Date.now()}`})}catch{}}
+async function requestTaskNotifyPermission(){
+  if(!taskNotifyEnabled()||taskNotifyPermission()!=='default')return;
+  try{await window.Notification.requestPermission?.()}catch{}
+}
 function syncPermissionControl(){normalizePermissionMode();const selected=selectedPermission();$('#modeButton .control-label').textContent=t(state.planMode?'Plan mode':selected.label);$('#modeButton').classList.toggle('active',state.planMode||state.permissionMode!=='default');if($('#settingsPermissionValue'))$('#settingsPermissionValue').textContent=t(selected.label);syncPermissionSettings();renderPermissionMenu()}
 function setPermissionMode(mode){if(!permissionModeAvailable(mode))return;const selected=permissionModeDefinition(mode);state.permissionMode=mode;localStorage.setItem('codex-webui-permission-mode',mode);syncPermissionControl();closePermissionMenu();toast(selected.label)}
 function setPermissionVisibility(kind,enabled){state.permissionVisibility[kind]=Boolean(enabled);localStorage.setItem(kind==='autoReview'?'codex-webui-permission-auto-review':'codex-webui-permission-full-access',String(Boolean(enabled)));normalizePermissionMode();syncPermissionControl()}

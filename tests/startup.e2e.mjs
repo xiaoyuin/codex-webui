@@ -24,6 +24,8 @@ try {
     });
   });
 
+  // iOS browser tabs may lack the Notification API. Exercise a normal load
+  // first, then reload the same session with notifications unavailable.
   const shell = await page.goto(base);
   assert.match(shell.headers()['cache-control'], /no-store/);
   if (process.env.TEST_LOGIN_PASSWORD) {
@@ -41,11 +43,17 @@ try {
   assert.equal(connections.length, 1);
   const threadId = process.env.HISTORY_THREAD_ID;
   if (threadId) await page.evaluate(id => localStorage.setItem('codex-webui-active-thread', id), threadId);
+  await page.addInitScript(() => { delete window.Notification; });
   await page.reload();
+  assert.equal(await page.evaluate(() => typeof window.Notification), 'undefined');
+  assert.deepEqual(errors, []);
   await page.waitForFunction(id => {
     const state = globalThis.__codexWebuiDebug?.state;
-    return state?.connected && state.models.length && (!id || state.active?.id === id);
+    return state?.connected && state.models.length && (!id || state.active?.id === id)
+      && !document.querySelector('#threadList .startup-pending');
   }, threadId);
+  assert.equal(await page.locator('#settingsTaskNotifyToggle').isDisabled(), true);
+  assert(connections[1]?.includes('received thread/list'));
   assert.equal(connections.length, 2);
   if (threadId) {
     const trace = connections[1];
