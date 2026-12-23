@@ -33,12 +33,12 @@ Codex WebUI 直接连接 `codex app-server --stdio`，通过响应式浏览器�
 - 工具动画和执行状态由真实 item/turn 通知驱动
 - Unified / Split Diff、自动换行、全部展开/收起、Undo 和 Reapply
 - 安全的 Markdown、GFM、代码块、链接和 KaTeX
-- 带目录边界检查的项目文件夹选择器
+- 搜索已有项目、建立独立会话，或在 `CODEX_WEBUI_CWD` 下新建项目。
 - Codex 风格的侧栏账号身份，支持姓名、同源代理头像 fallback 和套餐
-- Codex Desktop 风格的 46px 顶栏，分别提供 Bottom Panel、Summary 和 Task Side Panel 控制；Bottom Panel 打开官方式 New tab 启动页
-- 基于 xterm.js 的真实 Bottom Panel PTY 终端，支持 256 色 ANSI、窗口尺寸同步，以及 Vim/控制键交互
+- 侧栏宽度可调；子 Agent 详情只在 Subagents 标签内只读打开，保留主会话草稿和阅读位置。
+- 侧栏提供经过认证的真实 PTY 终端，支持 ANSI 色彩、窗口大小调整和交互式键盘输入。
 - 默认收起的 Summary 面板，对齐原生 Environment、Scheduled、Computer Use、Plan、Side tasks 和 Sources 区块；app-server 可提供的数据会真实展示，仅原生 store 可提供的区块使用明确的不可用或空状态，不会伪造内容
-- 默认收起的 Task Side Panel，复刻官方 New tab 启动页：Review 打开真实 Diff，Files opens the [active project tree](./README.md#highlights)；其中仅原生桥接支持的 Terminal、Browser 和 Side task 会明确提示当前不可用，不会伪造工具界面
+- 支持 Review、文件浏览、聊天图片和跟随手机键盘可视范围调整的输入框。
 - 使用统一 Codex 风格 token 的浅色/深色界面，以及灰色透明背景的单色 Codex Knot
 - 长会话先显示最近 5 轮。向上滚动到顶部附近，或点击「加载更早的消息」，每次再加载 5 轮并保持阅读位置。
 - 桌面与移动端响应式布局，手机端使用全屏 Summary 与 Task Side Panel 抽屉
@@ -165,7 +165,9 @@ Review 数据来自 `turn/diff/updated`。聚合 Unified Diff 会被解析为文
 
 Undo/Reapply 被严格限制在配置的仓库根目录中。
 
-界面按 Codex Desktop 结构拆分为独立的 Bottom Panel、Summary 和 Task Side Panel。Bottom Panel 提供受现有认证保护的真实本地 PTY 终端，app-server 桥接则提供 Review 流程和受限的本地项目选择；Task Side Panel 中仅原生 Desktop 支持的 Terminal、内嵌 Browser 和 Side task 入口仍保留结构一致性，但会明确提示不可用，不会伪造对应功能。
+浏览历史不占用写入权。任务完成后，空闲会话约 35 秒释放。此 fork 使用实验性 app-server 接口（以 Codex CLI 0.179.0 验证）。请确保 PATH 中的 `codex` 版本兼容，更新后运行 `bun run build`。发送前会核对工作区和权限，版本或权限配置不兼容时会阻止发送。
+
+手动和自动审核不同于完全访问。完全访问需要针对会话显式确认，会解除沙盒和审批限制。偏好保存在 `~/.codex-webui-reviewers/`。这是单用户服务，登录者还可操作真实终端，只应向可信操作者开放。仓库不包含隧道或身份提供方配置。
 
 ## 架构
 

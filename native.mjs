@@ -1,0 +1,680 @@
+import { realpathSync, lstatSync, statSync, readdirSync, existsSync, mkdirSync, rmdirSync } from 'node:fs';
+import { basename, join, resolve, parse, isAbsolute, sep, relative } from 'node:path';
+// Bun realpathSync opens directories on macOS and may block the event loop.
+// Only accept absolute, normalized directory chains without symlinks.
+function plainDirectory(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) || resolve(path) !== path || path.includes('\0'))
+    return false;
+  let current = parse(path).root;
+  for (const name of path.slice(current.length).split(sep)) {
+    current = join(current, name);
+    if (!lstatSync(current).isDirectory()) return false;
+  }
+  return true;
+}
+import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { policy, rootMode, answer } from './policy.mjs';
+const nativePermissions = {
+  'workspace-write': { id: ':workspace', type: 'workspaceWrite' },
+  'read-only': { id: ':read-only', type: 'readOnly' },
+  'full-access': { id: ':danger-full-access', type: 'dangerFullAccess' },
+};
+export function bridge(request, send, broadcast, home, base) {
+  const owned = new Map(),
+    approvals = new Map(),
+    active = new Set(),
+    timers = new Map();
+  let roots = new Set(),
+    expires = 0,
+    projectInfo = new Map(),
+    choices = [],
+    revision = 0;
+  // WebUI choices are explicit, per-thread, and never inferred from native history.
+  const store = join(home, '.codex-webui-reviewers');
+  const reviewLocks = new Set(),
+    compactions = new Map(),
+    compactOnly = new Set();
+  function busy(id) {
+    return (
+      active.has(id) || reviewLocks.has(id) || [...approvals.values()].some((x) => x.params.threadId === id)
+    );
+  }
+  async function compactThread(p) {
+    const id = p?.threadId;
+    if (!validId(id) || Object.keys(p).length !== 1) throw Error('请选择有效会话');
+    if (busy(id) || compactions.has(id)) throw Error('本轮尚未结束，请稍后再压缩');
+    const job = { turnId: null };
+    compactions.set(id, job);
+    clearTimeout(timers.get(id));
+    function check(thread) {
+      if (
+        !thread ||
+        thread.id !== id ||
+        thread.parentThreadId ||
+        thread.archivedAt ||
+        thread.archived ||
+        thread.path?.includes('/archived_sessions/')
+      )
+        throw Error('此会话不可压缩');
+      if (compactions.get(id) !== job || busy(id) || thread.status?.type === 'active')
+        throw Error('本轮尚未结束，请稍后再压缩');
+    }
+    try {
+      const { thread } = await request('thread/read', { threadId: id, includeTurns: false });
+      check(thread);
+      if (!owned.has(id) && !compactOnly.has(id)) {
+        // Rejoin by original ID only; never override the saved model, workspace or access.
+        const resumed = await request('thread/resume', { threadId: id, excludeTurns: true });
+        if (resumed.thread?.id === id) compactOnly.add(id);
+        check(resumed.thread);
+      }
+      await request('thread/compact/start', { threadId: id });
+      // The RPC result is an acknowledgement, not a completed summary.
+      if (compactions.get(id) === job && !job.turnId) {
+        job.timer = setTimeout(() => {
+          if (compactions.get(id) === job && !job.turnId) {
+            compactions.delete(id);
+            release(id);
+          }
+        }, 30000);
+        job.timer.unref?.();
+      }
+      return {};
+    } catch (e) {
+      if (compactions.get(id) === job && !job.turnId) {
+        compactions.delete(id);
+        release(id);
+      }
+      throw e;
+    }
+  }
+  const validId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(id);
+  function savedChoice(id, cwd) {
+    if (!validId(id)) return 'user';
+    try {
+      if (realpathSync(store) !== store) return 'user';
+      const file = join(store, id + '.json');
+      if (realpathSync(file) !== file) return 'user';
+      const row = JSON.parse(readFileSync(file, 'utf8'));
+      if (row.threadId === id && row.reviewer === 'auto_review') return 'auto_review';
+      if (
+        row.threadId === id &&
+        row.access === 'full-access' &&
+        row.confirmed === true &&
+        cwd &&
+        row.cwd === cwd &&
+        (statSync(store).mode & 0o077) === 0 &&
+        (statSync(file).mode & 0o077) === 0 &&
+        plainDirectory(cwd)
+      ) {
+        const stat = statSync(cwd);
+        if (stat.ino === row.ino && stat.dev === row.dev) return 'full-access';
+      }
+    } catch {
+      /* Missing or invalid choices default to manual. */
+    }
+    return 'user';
+  }
+  function savedReviewer(id) {
+    return savedChoice(id) === 'auto_review' ? 'auto_review' : 'user';
+  }
+  function rememberReviewer(id, reviewer, cwd) {
+    if (!validId(id) || !['auto_review', 'user', 'full-access'].includes(reviewer))
+      throw Error('无效的审批选项');
+    if (reviewer === 'user' && !existsSync(store)) return;
+    mkdirSync(store, { recursive: true, mode: 0o700 });
+    if (realpathSync(store) !== store || (statSync(store).mode & 0o077) !== 0)
+      throw Error('审批偏好存储不可用');
+    const file = join(store, id + '.json');
+    if (reviewer === 'user') {
+      try {
+        unlinkSync(file);
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+      }
+    } else {
+      const tmp = join(store, randomUUID() + '.tmp');
+      let row = { threadId: id, reviewer };
+      if (reviewer === 'full-access') {
+        if (!plainDirectory(cwd)) throw Error('原目录不可用');
+        const { dev, ino } = statSync(cwd);
+        row = { threadId: id, access: reviewer, confirmed: true, cwd, dev, ino };
+      }
+      writeFileSync(tmp, JSON.stringify(row), { flag: 'wx', mode: 0o600 });
+      try {
+        renameSync(tmp, file);
+      } catch (e) {
+        try {
+          unlinkSync(tmp);
+        } catch {}
+        throw e;
+      }
+    }
+  }
+  async function confirmFullAccess(p) {
+    const id = p?.threadId;
+    if (!validId(id) || p.confirmed !== true || Object.keys(p).length !== 2)
+      throw Error('需要确认本会话的完全访问权限');
+    if (reviewLocks.has(id) || compactions.has(id)) throw Error('会话状态正在变化，请重试');
+    reviewLocks.add(id);
+    try {
+      const { thread } = await request('thread/read', { threadId: id, includeTurns: false });
+      if (
+        thread.id !== id ||
+        thread.parentThreadId ||
+        thread.archived ||
+        thread.archivedAt ||
+        thread.path?.includes('/archived_sessions/') ||
+        (owned.has(id) && owned.get(id).cwd !== thread.cwd)
+      )
+        throw Error('会话状态已变化，请重新打开');
+      rememberReviewer(id, 'full-access', thread.cwd);
+      const data = {
+        threadId: id,
+        mode: 'full-access',
+        status: active.has(id) || thread.status?.type === 'active' ? 'deferred' : 'saved',
+      };
+      broadcast({ type: 'host/access/changed', ...data });
+      return data;
+    } finally {
+      reviewLocks.delete(id);
+    }
+  }
+  function publishReviewer(threadId, reviewer, turnId, status) {
+    const data = { threadId, reviewer, turnId, status };
+    broadcast({ type: 'host/reviewer/changed', ...data });
+    return data;
+  }
+  async function selectReviewer(p) {
+    const { threadId: id, turnId, reviewer } = p;
+    if (
+      !validId(id) ||
+      (turnId !== null && !validId(turnId)) ||
+      !['user', 'auto_review'].includes(reviewer) ||
+      Object.keys(p).some((k) => !['threadId', 'turnId', 'reviewer'].includes(k))
+    )
+      throw Error('无效的审批选项');
+    if (compactions.has(id)) throw Error('压缩期间不能切换审核方式');
+    if (reviewLocks.has(id)) throw Error('正在切换审批方式');
+    reviewLocks.add(id);
+    try {
+      const session = owned.get(id);
+      if (turnId === null) {
+        if (active.has(id)) throw Error('任务状态已变化，请重试');
+        const { thread } = await request('thread/read', { threadId: id, includeTurns: false });
+        if (
+          thread.id !== id ||
+          thread.parentThreadId ||
+          thread.archivedAt ||
+          thread.path?.includes('/archived_sessions/') ||
+          active.has(id) ||
+          thread.status?.type === 'active'
+        )
+          throw Error('会话状态已变化，请重新打开');
+        rememberReviewer(id, reviewer);
+        return publishReviewer(id, reviewer, null, 'saved');
+      }
+      const stillCurrent = () => owned.get(id) === session && session?.turnId === turnId && active.has(id);
+      if (!stillCurrent()) throw Error('当前轮已结束或不属于此服务');
+      // Reviewer changes cannot remove an existing unrestricted sandbox.
+      if (session.mode === 'full-access') {
+        rememberReviewer(id, reviewer);
+        return publishReviewer(id, reviewer, turnId, 'deferred');
+      }
+      const r = await request('turn/settings/update', { threadId: id, turnId, approvalsReviewer: reviewer });
+      if (r?.status !== 'applied' || !stillCurrent()) throw Error('当前轮未确认切换');
+      session.liveReviewer = reviewer;
+      try {
+        rememberReviewer(id, reviewer);
+      } catch {
+        return publishReviewer(id, reviewer, turnId, 'appliedUnsaved');
+      }
+      return publishReviewer(id, reviewer, turnId, 'applied');
+    } finally {
+      reviewLocks.delete(id);
+    }
+  }
+  async function projects() {
+    if (Date.now() < expires) return roots;
+    const info = new Map(),
+      byId = new Map(),
+      version = revision;
+    const next = new Set();
+    function add(p) {
+      try {
+        const sub = relative(home, p);
+        if (sub && !isAbsolute(sub) && !sub.startsWith('.') && p !== base && plainDirectory(p)) next.add(p);
+      } catch {
+        /* A stale project must not hide the others. */
+      }
+    }
+    for (const d of readdirSync(base, { withFileTypes: true }))
+      if (d.isDirectory() && !d.name.startsWith('.') && existsSync(join(base, d.name, '.git')))
+        add(join(base, d.name));
+    let cursor;
+    do {
+      const r = await request('project/list', { cursor, limit: 100 });
+      for (const p of r.data)
+        for (const x of p.roots) {
+          add(x.path);
+          if (!next.has(x.path) || !p.id) continue;
+          const label = String(p.name || '').trim();
+          const name = label && !/[\\/]/.test(label) ? label : basename(x.path);
+          if (!byId.has(p.id)) byId.set(p.id, { id: p.id, name, path: x.path, roots: [] });
+          const entry = byId.get(p.id);
+          if (!entry.roots.includes(x.path)) entry.roots.push(x.path);
+          info.set(x.path, info.has(x.path) ? null : { id: p.id, name });
+        }
+      cursor = r.nextCursor;
+    } while (cursor);
+    if (revision !== version) return projects();
+    roots = next;
+    projectInfo = info;
+    choices = [...byId.values()];
+    expires = Date.now() + 30000;
+    return roots;
+  }
+  async function createProject(p) {
+    const name = typeof p?.name === 'string' ? p.name.trim().normalize('NFC') : '';
+    if (
+      !name ||
+      name.startsWith('.') ||
+      name.length > 80 ||
+      Buffer.byteLength(name) > 220 ||
+      /[\x00-\x1f\x7f/\\:]/.test(name)
+    )
+      throw Error('请输入有效的项目名称');
+    if (!plainDirectory(base) || base === home || base === parse(base).root) throw Error('项目目录不可用');
+    const path = join(base, name);
+    if (typeof p.key !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(p.key))
+      throw Error('创建请求无效');
+    await projects();
+    const same = (s) => s.normalize('NFC').toLowerCase() === name.toLowerCase();
+    if (choices.some((x) => same(x.name)) || [...roots].some((x) => same(basename(x))))
+      throw Error('同名项目已存在');
+    try {
+      mkdirSync(path, { mode: 0o700 });
+    } catch (error) {
+      throw Error(error.code === 'EEXIST' ? '同名目录已存在，请换个名称' : '无法创建项目目录');
+    }
+    const created = statSync(path);
+    try {
+      const { project } = await request('project/create', { name, roots: [{ path }], idempotencyKey: p.key });
+      if (!project?.id || !project.roots?.some((r) => r.path === path)) throw Error('Unexpected project');
+      revision++;
+      expires = 0;
+      return { name: project.name, path, id: project.id };
+    } catch {
+      revision++;
+      expires = 0;
+      // A lost acknowledgement must not remove a registered or populated workspace.
+      try {
+        const registered = await projects();
+        const current = statSync(path);
+        if (registered.has(path) && projectInfo.get(path)?.name === name)
+          return { name, path, id: projectInfo.get(path).id };
+        if (
+          !registered.has(path) &&
+          current.ino === created.ino &&
+          current.dev === created.dev &&
+          realpathSync(path) === path
+        )
+          rmdirSync(path);
+      } catch {}
+      throw Error('创建项目失败，请重新打开项目列表确认');
+    }
+  }
+  function release(id) {
+    clearTimeout(timers.get(id));
+    timers.delete(id);
+    if ((!owned.has(id) && !compactOnly.has(id)) || active.has(id) || compactions.has(id)) return;
+    timers.set(
+      id,
+      setTimeout(() => {
+        timers.delete(id);
+        if (active.has(id) || compactions.has(id)) return;
+        const subscribed = owned.delete(id);
+        const compact = compactOnly.delete(id);
+        if (subscribed || compact) request('thread/unsubscribe', { threadId: id }).catch(() => {});
+      }, 30000),
+    );
+  }
+  function note(m) {
+    if (m.method === 'project/changed') {
+      revision++;
+      expires = 0;
+    }
+    const id = m.params?.threadId;
+    if (m.method === 'turn/started') {
+      active.add(id);
+      const session = owned.get(id);
+      const job = compactions.get(id);
+      if (job) {
+        clearTimeout(job.timer);
+        job.turnId = m.params.turn?.id;
+      }
+      if (session && session.turnId !== m.params.turn?.id) {
+        session.turnId = m.params.turn?.id;
+        session.liveReviewer = session.reviewer;
+      }
+    }
+    if (m.method === 'turn/completed' || m.method === 'thread/closed') {
+      const session = owned.get(id);
+      if (
+        m.method === 'turn/completed' &&
+        session?.turnId &&
+        m.params.turn?.id &&
+        session.turnId !== m.params.turn.id
+      )
+        return;
+      const job = compactions.get(id);
+      if (m.method === 'turn/completed' && job?.turnId && job.turnId !== m.params.turn?.id) return;
+      if (job) {
+        clearTimeout(job.timer);
+        compactions.delete(id);
+      }
+      if (m.method === 'thread/closed') compactOnly.delete(id);
+      if (session) session.turnId = null;
+      active.delete(id);
+      if (m.method === 'thread/closed') owned.delete(id);
+      release(id);
+      for (const [k, r] of approvals) if (r.params.threadId === id) approvals.delete(k);
+    }
+    if (m.method === 'serverRequest/resolved') approvals.delete(m.params.requestId);
+  }
+  function ask(m) {
+    if (
+      !owned.has(m.params?.threadId) ||
+      ![
+        'item/commandExecution/requestApproval',
+        'item/fileChange/requestApproval',
+        'item/permissions/requestApproval',
+      ].includes(m.method) ||
+      !Number.isSafeInteger(m.id)
+    )
+      return send({ id: m.id, error: { code: -32601, message: 'Unsupported request' } });
+    approvals.set(m.id, m);
+    broadcast({ type: 'codex/request', payload: m });
+  }
+  const respond = (key, result) => send(answer(approvals, key, result));
+  function reject(key) {
+    if (!approvals.delete(key)) throw Error('Invalid or expired approval');
+    send({ id: key, error: { code: -32603, message: 'Client could not handle approval' } });
+  }
+  async function dispatch(method, p) {
+    if (method === 'host/agents') {
+      const { parentThreadId, cursor } = p || {};
+      if (
+        !validId(parentThreadId) ||
+        (cursor != null && (typeof cursor !== 'string' || cursor.length > 8192))
+      )
+        throw Error('Invalid parent or cursor');
+      const page = await request('thread/list', {
+        parentThreadId,
+        cursor: cursor || undefined,
+        limit: 50,
+        archived: false,
+        modelProviders: [],
+        useStateDbOnly: true,
+        sortKey: 'recency_at',
+        sourceKinds: ['subAgentThreadSpawn', 'subAgent'],
+      });
+      const data = page.data
+        .filter((t) => t.parentThreadId === parentThreadId && t.id !== parentThreadId)
+        .map((t) => ({
+          id: t.id,
+          parentThreadId,
+          agentNickname: t.agentNickname,
+          agentRole: t.agentRole,
+          agentPath: t.source?.subAgent?.thread_spawn?.agent_path,
+          status: t.status,
+        }));
+      return { data, nextCursor: page.nextCursor };
+    }
+    if (method === 'thread/delete') {
+      if (!validId(p?.threadId) || busy(p.threadId)) throw Error('Invalid or busy thread');
+      const { thread } = await request('thread/read', { threadId: p.threadId, includeTurns: false });
+      if (thread?.id !== p.threadId || thread.parentThreadId || thread.status?.type === 'active')
+        throw Error('Thread unavailable');
+    }
+    if (method === 'thread/readState/update') {
+      const { threadId, operation, expectedRevision } = p || {};
+      if (
+        !validId(threadId) ||
+        operation?.type !== 'read' ||
+        typeof expectedRevision !== 'string' ||
+        !expectedRevision.trim() ||
+        expectedRevision.length > 512
+      )
+        throw Error('Invalid read receipt');
+      return request(method, { threadId, operation: { type: 'read' }, expectedRevision });
+    }
+    if (method === 'thread/compact/start') return compactThread(p);
+    if (method === 'host/access/confirm') return confirmFullAccess(p);
+    if (method === 'host/reviewer/set') return selectReviewer(p);
+    if (method === 'host/project/create') return createProject(p);
+    if (method === 'host/projects') {
+      const all = await projects();
+      const data = [...all]
+        .sort()
+        .map((path) => ({ path, name: projectInfo.get(path)?.name || basename(path) }));
+      return {
+        data,
+        choices: [
+          ...choices,
+          ...data.filter((row) => !projectInfo.has(row.path)).map((row) => ({ ...row, roots: [row.path] })),
+        ],
+      };
+    }
+    if (method === 'host/pending')
+      return { data: [...approvals.values()].filter((r) => r.params.threadId === p.threadId) };
+    let params = policy(method, p, base);
+    const id = params.threadId;
+    if (method === 'thread/turns/list' && p.itemsView === 'summary' && p.deferImages === true) {
+      params.itemsView = 'summary';
+      params.deferImages = true;
+    }
+    if (method === 'permissionProfile/list') {
+      // Named profiles are not selectable unless the bridge can verify their effective policy.
+      const result = await request(method, params);
+      return { ...result, data: (result.data || []).map((profile) => ({ ...profile, allowed: false })) };
+    }
+    if (method === 'thread/start' || method === 'thread/resume') {
+      if (id && compactions.has(id)) throw Error('正在压缩上下文');
+      if (id && reviewLocks.has(id)) throw Error('正在切换审批方式');
+      let cwd = p.cwd;
+      const list = await projects();
+      if (id) {
+        const { thread } = await request('thread/read', { threadId: id, includeTurns: false });
+        cwd = thread.cwd;
+        if (thread.parentThreadId) throw Error('Child threads are read-only');
+        if (thread.id !== id || thread.archivedAt || thread.path?.includes('/archived_sessions/'))
+          throw Error('归档对话仅供查看');
+      } else if (!list.has(cwd) && cwd !== home && cwd !== base) throw Error('请从项目列表选择工作目录');
+      if (!plainDirectory(cwd)) throw Error('原目录不可用');
+      if (
+        id &&
+        (compactions.has(id) ||
+          active.has(id) ||
+          [...approvals.values()].some((x) => x.params.threadId === id))
+      )
+        throw Error('当前任务尚未结束，不能切换权限');
+      const mode =
+        p.accessMode === 'full-access'
+          ? 'full-access'
+          : cwd === base && cwd !== home && cwd !== parse(cwd).root
+            ? 'workspace-write'
+            : rootMode(cwd, home, list);
+      params = policy(method, p, cwd);
+      delete params.sandbox;
+      if (!id && p.selectedProjectId) {
+        const choice = choices.find((x) => x.id === p.selectedProjectId && x.roots.includes(cwd));
+        if (!choice) throw Error('项目已变化，请重新选择');
+        params.projectId = choice.id;
+      } else if (!id && projectInfo.get(cwd)?.id) params.projectId = projectInfo.get(cwd).id;
+      const full = mode === 'full-access';
+      if (full && (id ? savedChoice(id, cwd) !== 'full-access' : p.confirmedFullAccess !== true))
+        throw Error('请重新确认此会话的完全访问权限');
+      const reviewer = p.accessMode === 'guardian-approvals' ? 'auto_review' : 'user';
+      if (id && reviewer === 'auto_review' && savedReviewer(id) !== reviewer)
+        throw Error('审批偏好已变化，请重新选择');
+      params.approvalsReviewer = reviewer;
+      params.permissions = nativePermissions[mode].id;
+      params.approvalPolicy = full ? 'never' : 'on-request';
+      let r = await request(method, params);
+      const k = r.thread.id;
+      // A warm resume after compact may ignore overrides. Reconcile only on the
+      // same idle thread and workspace, then verify the effective profile again.
+      const same = () =>
+        r.thread?.id === k && (!id || k === id) && r.cwd === cwd && (!r.thread.cwd || r.thread.cwd === cwd);
+      const idle = () => !busy(k) && !compactions.has(k) && r.thread.status?.type !== 'active';
+      const matches = () =>
+        r.approvalPolicy === params.approvalPolicy &&
+        r.approvalsReviewer === reviewer &&
+        r.activePermissionProfile?.id === params.permissions &&
+        r.sandbox?.type === nativePermissions[mode].type &&
+        (full || r.sandbox?.networkAccess !== true);
+      const authorized = () => !full || !id || savedChoice(id, cwd) === 'full-access';
+      try {
+        if (id && same() && idle() && authorized() && !matches()) {
+          await request('thread/settings/update', {
+            threadId: id,
+            permissions: params.permissions,
+            approvalPolicy: params.approvalPolicy,
+            approvalsReviewer: reviewer,
+          });
+          if (!idle() || !authorized()) throw Error('会话状态已变化，未发送');
+          r = await request(method, params);
+        }
+        if (!same() || !idle() || !authorized() || !matches()) throw Error('会话权限与工作区不一致，未发送');
+      } catch (error) {
+        if (
+          k &&
+          (!id || id === k) &&
+          !active.has(k) &&
+          !compactions.has(k) &&
+          r.thread?.status?.type !== 'active'
+        ) {
+          owned.delete(k);
+          compactOnly.delete(k);
+          await request('thread/unsubscribe', { threadId: k }).catch(() => {});
+        }
+        throw error;
+      }
+      compactOnly.delete(k);
+      owned.set(k, { cwd, mode, reviewer, liveReviewer: reviewer, turnId: null });
+      release(k);
+      if (!id && full) rememberReviewer(k, 'full-access', cwd);
+      else if (!id && reviewer === 'auto_review') rememberReviewer(k, reviewer);
+      return { thread: r.thread, model: r.model, reasoningEffort: r.reasoningEffort, mode, reviewer };
+    }
+    if (method.startsWith('turn/') && compactions.has(id)) {
+      const job = compactions.get(id);
+      if (method === 'turn/interrupt' && job.turnId && job.turnId === params.turnId)
+        return request(method, params);
+      throw Error('正在压缩上下文，请稍后再发送');
+    }
+    if (method.startsWith('turn/')) {
+      const session = owned.get(id);
+      if (!session) throw Error('请重新打开对话再发送');
+      const { cwd, mode } = session;
+      if (!plainDirectory(cwd)) throw Error('工作目录已变化');
+      params = policy(method, p, cwd);
+      if (method === 'turn/start') {
+        const full = mode === 'full-access';
+        if ((p.accessMode === 'full-access') !== full || (full && savedChoice(id, cwd) !== 'full-access'))
+          throw Error('权限已变化，请重新发送');
+        if (active.has(id) || reviewLocks.has(id)) throw Error('任务状态已变化，请重试');
+        const reviewer = p.accessMode === 'guardian-approvals' ? 'auto_review' : 'user';
+        if (session.reviewer !== reviewer || (reviewer === 'auto_review' && savedReviewer(id) !== reviewer))
+          throw Error('审批偏好已变化，请重新选择');
+        params.approvalsReviewer = reviewer;
+        delete params.sandboxPolicy;
+        params.permissions = nativePermissions[mode].id;
+        params.approvalPolicy = full ? 'never' : 'on-request';
+        clearTimeout(timers.get(id));
+        active.add(id);
+        try {
+          const result = await request(method, params);
+          if (active.has(id) && !session.turnId) session.turnId = result.turn?.id;
+          return result;
+        } catch (e) {
+          active.delete(id);
+          release(id);
+          throw e;
+        }
+      }
+    }
+    const r = await request(method, params);
+    if (method === 'thread/read' && r.thread?.id === id) {
+      const choice = savedChoice(id, r.thread.cwd);
+      r.thread.webReviewer = choice === 'auto_review' ? 'auto_review' : 'user';
+      r.thread.webAccessMode =
+        choice === 'full-access'
+          ? 'full-access'
+          : choice === 'auto_review'
+            ? 'guardian-approvals'
+            : 'default';
+      const live = owned.get(id);
+      if (live?.turnId && active.has(id))
+        r.thread.webLiveReview = {
+          turnId: live.turnId,
+          reviewer: live.liveReviewer,
+          full: live.mode === 'full-access',
+        };
+    }
+    if (method === 'thread/list')
+      r.data = r.data.map(
+        ({
+          id,
+          name,
+          preview,
+          cwd,
+          projectId,
+          projectless,
+          workspaceKind,
+          source,
+          recencyAt,
+          updatedAt,
+          createdAt,
+          status,
+          model,
+        }) => ({
+          id,
+          name,
+          preview: preview?.slice(0, 180),
+          cwd,
+          projectId,
+          projectless,
+          workspaceKind,
+          source,
+          recencyAt,
+          updatedAt,
+          createdAt,
+          status,
+          model,
+          archived: params.archived,
+        }),
+      );
+    return r;
+  }
+  return {
+    dispatch,
+    respond,
+    reject,
+    note,
+    ask,
+    reset() {
+      for (const v of timers.values()) clearTimeout(v);
+      timers.clear();
+      for (const job of compactions.values()) clearTimeout(job.timer);
+      compactions.clear();
+      compactOnly.clear();
+      owned.clear();
+      active.clear();
+      approvals.clear();
+      expires = 0;
+    },
+  };
+}

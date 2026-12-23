@@ -15,7 +15,8 @@ import { createTerminalSession, normalizeTerminalResize, resolveTerminalCwd } fr
 import { readWorkspaceContext } from "./workspace-context.js";
 import { searchWorkspaceFiles } from "./file-search.js";
 import { resolveLocalFile } from "./file-service.js";
-import { resolveLocalImage } from "./image-service.js";
+import { chatImages } from "./chat-images.mjs";
+import { bridge } from "./native.mjs";
 import { createSidebarProjects } from "./sidebar-projects.js";
 import { LiveSessionStore } from "./live-session-service.js";
 import {
@@ -61,7 +62,7 @@ if (projectless && !configuredReviewRoot) {
 }
 const defaultCwd = resolve(process.env.CODEX_WEBUI_CWD || (projectless ? homeDir : appRoot));
 const browseRoots = defaultBrowseRoots(homeDir);
-const imageRoots = [...new Set([...browseRoots, resolve(tmpdir()), resolve("/tmp")])];
+const imageIndex = chatImages(homeDir, undefined, join(appRoot, "tmp"));
 const fileRoots = [...new Set([...browseRoots, defaultCwd, resolve(tmpdir()), resolve("/tmp")])];
 const reviewRoots = [resolve(configuredReviewRoot || defaultCwd)];
 const clients = new Set<WebSocket>();
@@ -85,12 +86,17 @@ const accountLoader = createAccountIdentityLoader(async (refresh) => {
   return resolveAccountIdentity(account);
 });
 
+const native = bridge(request, sendRaw, broadcast, homeDir, defaultCwd);
+
 function startCodex() {
   if (shuttingDown) return;
   if (codex && codex.exitCode === null) return;
-  const child = spawn("codex", ["app-server", "--stdio"], {
+  const child = spawn("codex", [
+    "app-server", "--stdio", "-c", "thread_unload_delay_secs=5",
+    "-c", 'approvals_reviewer="user"', "-c", 'approval_policy="on-request"', "-c", 'default_permissions=":read-only"',
+  ], {
     cwd: defaultCwd,
-    env: process.env,
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("CODEX_WEBUI_"))),
     stdio: ["pipe", "pipe", "pipe"],
     detached: process.platform !== "win32",
   });
@@ -107,7 +113,7 @@ function startCodex() {
       stdoutBuffer = stdoutBuffer.slice(pos + 1);
       if (!line) continue;
       try { handleCodex(JSON.parse(line)); }
-      catch (error) { console.error("[codex-webui] invalid app-server JSON:", line, error); }
+      catch { console.error("[codex-webui] invalid app-server JSON"); }
     }
   });
   child.stderr.setEncoding("utf8");
@@ -115,6 +121,7 @@ function startCodex() {
   child.on("exit", (code, signal) => {
     connected = false;
     accountLoader.invalidate();
+    native.reset();
     reviewDiffs.clear();
     broadcast({ type: "bridge/status", status: "disconnected", code, signal });
     for (const item of pending.values()) item.reject(new Error("Codex app-server exited"));
@@ -187,10 +194,12 @@ function handleCodex(message: any) {
     }
   }
   if (message.id !== undefined && message.method) {
-    broadcast({ type: "codex/request", payload: message });
+    native.ask(message);
     return;
   }
   if (message.method) {
+    native.note(message);
+    imageIndex.note(message);
     if (message.method === "project/changed" || message.method === "thread/project/updated") sidebarProjects.invalidate();
     if (message.method === "account/updated") accountLoader.invalidate();
     if (message.method === "turn/diff/updated") reviewDiffs.record(message.params || {});
@@ -270,15 +279,17 @@ async function dispatchBrowserMessage(message: any) {
   if (message?.type === "rpc") {
     try {
       if (!isAllowedBrowserRpcMethod(message.method)) throw new Error("RPC method is not available to browser clients");
+      if (!connected) throw new Error("Codex not connected");
       const params = message.params || {};
       const result = message.method === "host/thread/live"
         ? await readLiveThread(params.threadId)
-        : await request(message.method, params);
+        : await native.dispatch(message.method, params);
       if (message.method === "thread/list" && Array.isArray(result.data)) {
         result.data = await sidebarProjects.group(result.data, resolve(codexSessionsRoot, ".."));
       } else if ((message.method === "thread/start" || message.method === "thread/read") && result.thread) {
         [result.thread] = await sidebarProjects.group([result.thread], resolve(codexSessionsRoot, ".."));
       }
+      imageIndex.rpc(message.method, params, result);
       recordThreadPathsFromRpc(result);
       recordReviewDiffsFromRpc(message.method, params, result);
       return { type: "rpc/result", id, result };
@@ -288,12 +299,12 @@ async function dispatchBrowserMessage(message: any) {
   }
   if (message?.type === "codex/response") {
     if (!Number.isSafeInteger(message.requestId)) throw new Error("Invalid Codex request id");
-    sendRaw({ id: message.requestId, result: message.result });
+    native.respond(message.requestId, message.result);
     return { type: "ack" };
   }
   if (message?.type === "codex/error") {
     if (!Number.isSafeInteger(message.requestId)) throw new Error("Invalid Codex request id");
-    sendRaw({ id: message.requestId, error: message.error });
+    native.reject(message.requestId);
     return { type: "ack" };
   }
   if (message?.type === "ping") return { type: "pong" };
@@ -677,20 +688,16 @@ const server = createServer(async (req, res) => {
       return;
     }
     try {
-      const image = resolveLocalImage(url.searchParams.get("path"), {
-        cwd: url.searchParams.get("cwd") || defaultCwd,
-        home: homeDir,
-        allowedRoots: imageRoots,
-      });
+      const image = imageIndex.read(url.searchParams);
       res.writeHead(200, {
         "content-type": image.contentType,
         "content-length": String(image.size),
         "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(image.filename)}`,
-        "cache-control": "private, max-age=60",
+        "cache-control": "private, no-store",
         "cross-origin-resource-policy": "same-origin",
         "x-content-type-options": "nosniff",
       });
-      res.end(readFileSync(image.path));
+      res.end(image.bytes);
     } catch {
       res.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
       res.end(JSON.stringify({ error: "Image unavailable" }));

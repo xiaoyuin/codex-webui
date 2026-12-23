@@ -74,9 +74,13 @@ export function isImageReference(value = "") {
   return IMAGE_EXTENSION.test(reference?.path || source);
 }
 
+let activeImageThread = () => null;
+export function setImageThreadProvider(provider) { activeImageThread = provider; }
 export function localImageUrl(path, cwd = "") {
   const query = new URLSearchParams({ path: String(path || "") });
   if (cwd) query.set("cwd", String(cwd));
+  const threadId = activeImageThread();
+  if (threadId) query.set('threadId',threadId);
   return `/api/images/local?${query}`;
 }
 
@@ -194,9 +198,29 @@ export function itemImageReferences(item = {}) {
     const source = candidateSource(value).trim();
     if (!source || seen.has(source)) return;
     seen.add(source);
-    references.push({ source, title: title || imageTitle(source) });
+    references.push({ source, title: title || (source.startsWith("data:") ? "Image" : imageTitle(source)) });
   };
   for (const path of item.imagePaths || []) add(path);
+  if (item.type === 'imageGeneration') {
+    const result = typeof item.result === 'string' ? item.result.trim() : '';
+    if (SAFE_DATA_IMAGE.test(result)) add(result,'Image');
+    else if (/^(iVBORw0KGgo|\/9j\/|UklGR)[a-zA-Z0-9+/=\s]+$/.test(result)) {
+      const type = result.startsWith('/9j/') ? 'jpeg' : result.startsWith('UklGR') ? 'webp' : 'png';
+      add(`data:image/${type};base64,${result}`,'Image');
+    } else if (item.savedPath) add(item.savedPath);
+  }
+  if (item.type === 'userMessage' && Array.isArray(item.content)) {
+    for (const part of item.content) {
+      if (part?.type !== 'text' || typeof part.text !== 'string') continue;
+      for (const line of part.text.split(/\r?\n/)) {
+        if (!line.startsWith('Attached file: ')) continue;
+        try {
+          const file = JSON.parse(line.slice('Attached file: '.length));
+          if (typeof file === 'string' && /^\/.*\/tmp\/attachment-[a-zA-Z0-9_-]+\/[^/]+$/.test(file) && IMAGE_EXTENSION.test(file)) add(file);
+        } catch { /* Ordinary text, not a serialized upload. */ }
+      }
+    }
+  }
   if (/image/i.test(String(item.type || ""))) {
     for (const value of [item.path, item.imagePath, item.src, item.url, item.imageUrl, item.image_url]) add(value, item.alt || item.title || item.name);
   }

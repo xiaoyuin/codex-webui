@@ -6,26 +6,19 @@ const errors=[];page.on('console',m=>{if(m.type()==='error'&&!m.text().includes(
 await page.goto(process.env.CODEX_WEBUI_TEST_URL||'http://127.0.0.1:8899',{waitUntil:'networkidle'});
 await page.waitForSelector('#newTask');
 await page.click('#newTask');
-const dialogAfterNewTask=await page.locator('#folderDialog').evaluate(e=>e.open);
+const dialogAfterNewTask=await page.locator('#projectPopup').isVisible();
 await page.click('#projectButton');
-await page.waitForSelector('#folderDialog[open]');
-await page.waitForSelector('.folder-item');
-const folders=await page.locator('.folder-item').count();
-await page.click('.folder-item');
-const confirmEnabled=await page.locator('#folderConfirm').isEnabled();
-await page.click('#folderConfirm');
+await page.waitForSelector('#projectPopup');
+const folders=await page.locator('#projectlessOption').count();
+const confirmEnabled=await page.locator('#projectlessOption').isEnabled();
+await page.click('#projectlessOption');
 const selectedPath=await page.locator('#projectPath').textContent();
 const workspaceName=await page.locator('#projectName').textContent();
 await page.click('#toggleSummaryPanel');
 await page.waitForFunction(()=>!document.querySelector('#summaryPanel').hidden);
 await page.click('#projectButton');
-await page.waitForFunction(()=>{const dialog=document.querySelector('#folderDialog');return dialog?.open&&(dialog.querySelector('.folder-item')||dialog.querySelector('.list-state')?.textContent?.includes('No subfolders'))});
-if(!await page.locator('#folderDialog .folder-item').count()){
-  await page.click('#folderUp');
-  await page.waitForSelector('#folderDialog[open] .folder-item');
-}
-await page.click('#folderDialog .folder-item');
-await page.click('#folderConfirm');
+await page.waitForSelector('#projectPopup');
+await page.click('#projectlessOption');
 const nextWorkspaceName=await page.locator('#projectName').textContent();
 const nextHeading=await page.locator('#emptyState h1').textContent();
 const summarySync=await page.evaluate(()=>({workspace:document.querySelector('#summaryWorkspace').textContent,branch:document.querySelector('#summaryBranch').textContent,open:!document.querySelector('#summaryPanel').hidden}));
@@ -35,4 +28,4 @@ const markdown={heading:await page.locator('#smokeMarkdown h2').count(),katex:aw
 await page.screenshot({path:artifact('browser-smoke.png'),fullPage:false});
 console.log(JSON.stringify({dialogAfterNewTask,folders,confirmEnabled,selectedPath,workspaceName,nextWorkspaceName,nextHeading,summarySync,markdown,errors},null,2));
 await browser.close();
-if(dialogAfterNewTask||!folders||!confirmEnabled||!workspaceName||!nextWorkspaceName||!nextHeading?.includes(nextWorkspaceName)||summarySync.workspace!==nextWorkspaceName||!summarySync.open||!markdown.heading||!markdown.katex||!markdown.code||errors.length)process.exit(1);
+if(dialogAfterNewTask||!folders||!confirmEnabled||!workspaceName||!nextWorkspaceName||!nextHeading||selectedPath!=='~'||summarySync.workspace!=='No project'||!summarySync.open||!markdown.heading||!markdown.katex||!markdown.code||errors.length)process.exit(1);

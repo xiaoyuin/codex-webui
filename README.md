@@ -33,12 +33,12 @@ Codex WebUI connects directly to `codex app-server --stdio` and exposes the loca
 - Tool activity states driven by real item/turn notifications
 - Unified and split diff review, word wrap, expand/collapse, Undo, and Reapply
 - Safe Markdown, GFM, fenced code blocks, links, and KaTeX rendering
-- Project-folder picker with restricted filesystem browsing
+- Search existing projects, start a standalone chat, or create a project under `CODEX_WEBUI_CWD`.
 - Codex-style sidebar account identity with display name, same-origin avatar fallback, and plan
-- Codex Desktop-style 46px header with separate Bottom Panel, Summary, and Task Side Panel controls; the Bottom Panel opens its native-style New tab launcher
-- Real Bottom Panel PTY terminal powered by xterm.js, with 256-color ANSI output, terminal resize, and interactive Vim/control-key support
+- Resizable side panel with read-only navigation inside the Subagents tab. The parent chat keeps its draft and scroll position.
+- Authenticated side-panel PTY with ANSI colors, resize, and interactive keyboard support.
 - Collapsed-by-default Summary panel matching the native Environment, Scheduled, Computer Use, Plan, Side tasks, and Sources sections; app-server data is shown when available and native-store-only sections use explicit unavailable or empty states instead of fabricated content
-- Collapsed-by-default Task Side Panel mirroring the native New tab launcher: Review opens the real diff, Files opens the active chat’s project tree, with expandable folders and downloadable files, and its native-bridge-only Terminal, Browser, and Side task entries show an explicit availability notice instead of a simulated tool
+- Review, Files, inline images, and a mobile composer that tracks the visible keyboard area.
 - Light and dark surfaces driven by shared Codex-style color tokens, including the monochrome transparent Codex Knot
 - Long conversations open on the latest five turns. Scroll toward the top or select **Load earlier messages** to load five more turns without losing your place.
 - Responsive desktop and mobile layouts with full-screen Summary and Task Side Panel drawers on phones
@@ -171,7 +171,9 @@ Review data is driven by `turn/diff/updated`. Unified diffs are parsed into file
 
 Undo/Reapply is deliberately restricted to the configured repository root.
 
-The shell mirrors Codex Desktop's separate Bottom Panel, Summary, and Task Side Panel controls. The Bottom Panel provides a real authenticated local PTY terminal, while the app-server bridge provides the Review flow and restricted local project selection. Native Desktop-only Task Side Panel Terminal, embedded Browser, and Side task tabs remain visible for structural parity but show a clear unavailable message instead of simulating those capabilities.
+Opening history does not take the writer from another app. After a turn finishes, allow about 35 seconds for an idle session to unload. This fork uses experimental app-server features (tested with Codex CLI 0.179.0). Use a recent compatible `codex` on PATH and rebuild with `bun run build` after updating. The server verifies workspace and permission settings before sending; a missing or incompatible profile can prevent a send.
+
+Manual and automatic review are distinct from Full access. Full access requires explicit confirmation for the thread and removes sandbox and approval protections. Preferences live in `~/.codex-webui-reviewers/`. Only expose this single-user service to trusted operators: a signed-in user can also run a real terminal. This repository does not configure a tunnel or identity provider.
 
 ## Architecture
 
