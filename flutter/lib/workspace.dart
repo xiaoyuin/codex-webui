@@ -5,11 +5,34 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
+import 'commands.dart';
+import 'alerts.dart';
+import 'labels.dart';
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'browser_pane.dart';
+import 'files_review.dart';
+import 'file_actions.dart';
+import 'terminal_pane.dart';
+import 'preferences.dart';
 import 'session.dart';
 import 'transcript.dart';
 
 class Workspace extends StatefulWidget {
-  const Workspace({super.key, required this.session});
+  const Workspace({
+    super.key,
+    required this.session,
+    this.prefs,
+    this.forget,
+    this.onSwitch,
+    this.onRetryLogin,
+    this.accountDrafts,
+  });
+  final Future<void> Function()? onSwitch;
+  final VoidCallback? onRetryLogin;
+  final Map<String, String>? accountDrafts;
+  final Preferences? prefs;
+  final Future<void> Function()? forget;
   final Session session;
   @override
   State<Workspace> createState() => _WorkspaceState();
@@ -17,9 +40,12 @@ class Workspace extends StatefulWidget {
 
 class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   Session get s => widget.session;
+  String tr(String value) => label(widget.prefs?.language, value);
+  final alerts = CompletionAlerts();
   final scaffold = GlobalKey<ScaffoldState>();
   final input = TextEditingController(), scroll = ScrollController();
-  final drafts = <String, String>{}, folded = <String>{};
+  late final drafts = widget.accountDrafts ?? <String, String>{};
+  final folded = <String>{};
   final focus = FocusNode();
   bool left = true, search = false, uploading = false;
   String query = '';
@@ -30,6 +56,384 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   String? problem;
   int selection = 0;
   bool reading = false;
+  final _plans = <String>{};
+  final _mentions = <String, List<String>>{};
+  List<String> get mentions => _mentions.putIfAbsent(draftKey, () => []);
+  int _completionId = 0, highlight = 0;
+  Timer? _debounce, _live;
+  MatchInfo? _match;
+  List<Obj> suggestions = [];
+  String? suggestionNote, readerCursor;
+  final usage = <String, Obj>{}, plans = <String, List<Obj>>{};
+  final panelWidths = <String, double>{};
+  StreamSubscription<Obj>? subscription;
+  String? _searchError;
+  Timer? _searchTimer;
+  bool archived = false;
+  int _queryId = 0;
+  int _navigation = 0;
+  List<Obj>? results;
+
+  SharedPreferences? _prefs;
+  bool _readingUpdate = false;
+  String _scope = '';
+  String get _widthKey => panel == 'info' ? 'summaryWidth' : 'toolsWidth';
+  void dismissMenu() {
+    _completionId++;
+    _debounce?.cancel();
+    _match = null;
+    suggestions = [];
+    suggestionNote = null;
+    highlight = 0;
+  }
+
+  void draftChanged(String value) {
+    dismissMenu();
+    final match = completion(value, input.selection.extentOffset);
+    setState(() {
+      _match = match;
+    });
+    if (match == null) return;
+    if (match.slash) {
+      suggestions = [
+        for (final key in commandMatches(
+          value,
+          input.selection.extentOffset,
+          active: s.id != null,
+        ))
+          {'id': key, 'title': '/$key', 'description': catalog[key]},
+      ];
+      return;
+    }
+    final n = _completionId;
+    final query = match.query.trim();
+    final cwd = s.current?['cwd'] ?? s.project?['path'];
+    final tasks = [
+      for (final t
+          in s.threads
+              .where(
+                (t) =>
+                    query.isNotEmpty &&
+                    titleOf(t).toLowerCase().contains(query.toLowerCase()),
+              )
+              .take(5))
+        {
+          'id': t['id'],
+          'title': titleOf(t),
+          'description': tr('对话'),
+          'token': titleOf(t),
+        },
+    ];
+    suggestions = [
+      if (cwd == null)
+        {'id': 'project', 'title': tr('选择项目'), 'description': tr('选择项目以引用文件')},
+      ...tasks,
+    ];
+    if (cwd == null || query.isEmpty || s.api is! WebApi) {
+      if (suggestions.isEmpty) suggestionNote = tr('输入文件名以搜索');
+      return;
+    }
+    suggestionNote = tr('搜索文件…');
+    _debounce = Timer(const Duration(milliseconds: 160), () async {
+      try {
+        final data = await (s.api as WebApi).getJson('/api/files/search', {
+          'cwd': cwd,
+          'query': query,
+        });
+        if (!mounted || n != _completionId) return;
+        setState(() {
+          suggestions = [
+            for (final f in rows(data['items']))
+              if (f['path'] is String)
+                {
+                  'id': 'file:${f['path']}',
+                  'title': f['path'].split('/').last,
+                  'description': f['path'],
+                  'token': f['path'],
+                },
+            ...tasks,
+          ];
+          highlight = 0;
+          suggestionNote = suggestions.isEmpty ? tr('未找到文件或对话') : null;
+        });
+      } catch (_) {
+        if (mounted && n == _completionId) {
+          setState(() => suggestionNote = tr('文件搜索不可用'));
+        }
+      }
+    });
+  }
+
+  Future<void> pickSuggestion(Obj item) async {
+    final m = _match;
+    if (m == null) return;
+    setState(dismissMenu);
+    if (item['token'] != null) {
+      final token = '@${item['token']}';
+      if (!mentions.contains(token)) mentions.add(token);
+      final text = input.text.replaceRange(m.start, m.end, '$token ');
+      input.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: m.start + token.length + 1),
+      );
+      focus.requestFocus();
+      return;
+    }
+    if (item['id'] == 'compact') {
+      final draft = input.text;
+      final id = s.id;
+      try {
+        if (s.turn != null || s.compacting || s.sending || s.id == null) {
+          throw StateError(tr('请选择空闲会话'));
+        }
+        await s.compact();
+        if (mounted && s.id == id && input.text == draft) input.clear();
+      } catch (e) {
+        s.error = displayError(e);
+        s.emit();
+      }
+      return;
+    }
+    if (m.slash) input.clear();
+    switch (item['id']) {
+      case 'plan':
+        setState(() {
+          if (!_plans.add(draftKey)) _plans.remove(draftKey);
+        });
+      case 'model':
+      case 'reasoning':
+        await models();
+      case 'project':
+        await projects();
+      case 'init':
+        input.text = '/init ';
+      case 'status':
+        show('info');
+      case 'mcp':
+        notice(tr('当前 WebUI 未提供 MCP 状态接口。'));
+    }
+  }
+
+  void notice(String text) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(text), behavior: SnackBarBehavior.floating),
+      );
+  }
+
+  Widget menu() => ConstrainedBox(
+    constraints: BoxConstraints(
+      maxHeight: math.min(
+        216,
+        math.max(
+          64,
+          (MediaQuery.sizeOf(context).height -
+                  MediaQuery.viewInsetsOf(context).bottom) *
+              .3,
+        ),
+      ),
+    ),
+    child: Material(
+      elevation: 3,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: ListView(
+        shrinkWrap: true,
+        padding: EdgeInsets.zero,
+        children: [
+          for (final (i, item) in suggestions.indexed)
+            ListTile(
+              key: Key('mention:${item['id']}'),
+              dense: true,
+              selected: i == highlight,
+              selectedTileColor: soft,
+              title: Text(
+                item['title'],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                item['description'],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              onTap: () => pickSuggestion(item),
+            ),
+          if (suggestionNote != null)
+            Padding(
+              padding: const EdgeInsets.all(10),
+              child: Text(suggestionNote!),
+            ),
+        ],
+      ),
+    ),
+  );
+  void _event(Obj event) {
+    final payload = event['payload'];
+    if (payload is! Obj) return;
+    final p = payload['params'];
+    if (p is! Obj) return;
+    final key = p['threadId'];
+    if (key == null) return;
+    if (payload['method'] == 'turn/completed' &&
+        p['turn'] is Obj &&
+        widget.prefs?.notifications == true) {
+      final name = s.threads.where((t) => t['id'] == key).firstOrNull;
+      unawaited(
+        alerts.completed(
+          p['turn'],
+          enabled: true,
+          name: name == null ? 'Codex' : titleOf(name),
+        ),
+      );
+    }
+    if (payload['method'] == 'thread/tokenUsage/updated' &&
+        p['tokenUsage'] is Obj) {
+      usage[key] = p['tokenUsage'];
+      update();
+    }
+    if (payload['method'] == 'turn/plan/updated') {
+      plans[key] = rows(p['plan']);
+      update();
+    }
+    if (child?['id'] == key &&
+        panel == 'agents' &&
+        !reading &&
+        !_readingUpdate) {
+      _live ??= Timer(const Duration(milliseconds: 640), () {
+        _live = null;
+        unawaited(refreshChild());
+      });
+    }
+  }
+
+  Future<void> refreshChild({bool earlier = false}) async {
+    if (_readingUpdate || child == null || panel != 'agents') return;
+    final n = selection, key = child!['id'];
+    _readingUpdate = true;
+    try {
+      final page = await s.history(key, before: earlier ? readerCursor : null);
+      if (!mounted || n != selection) return;
+      setState(() {
+        detail = {
+          for (final t
+              in (earlier
+                  ? [...page.items, ...detail]
+                  : [...detail, ...page.items]))
+            t['id']: t,
+        }.values.toList();
+        if (earlier) readerCursor = page.next;
+      });
+    } catch (e) {
+      if (mounted && n == selection) notice(displayError(e));
+    } finally {
+      _readingUpdate = false;
+    }
+  }
+
+  Future<void> restoreWorkspace() async {
+    if (s.api is! Bridge) return;
+    final navigation = _navigation;
+    try {
+      final prefs = _prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      _scope = (s.api as Bridge).base.origin;
+      setState(() {
+        left = prefs.getBool('sidebar') ?? true;
+        for (final k in ['toolsWidth', 'summaryWidth']) {
+          panelWidths[k] = prefs.getDouble(k) ?? 400;
+        }
+        folded.addAll(prefs.getStringList('folded:$_scope') ?? []);
+      });
+      final id = prefs.getString('thread:$_scope');
+      if (navigation != _navigation) return;
+      if (id != null && s.id == null && input.text.isEmpty) {
+        if (s.restoreId != id &&
+            s.cursor != null &&
+            !s.threads.any((t) => t['id'] == id)) {
+          s.restoreId = id;
+          await s.load();
+          if (!mounted ||
+              navigation != _navigation ||
+              s.id != null ||
+              input.text.isNotEmpty) {
+            return;
+          }
+        }
+        s.restoreId = null;
+        final t = s.threads.where((t) => t['id'] == id).firstOrNull;
+        if (t != null && !s.deleting(id)) {
+          input.text = drafts[id] ?? '';
+          await s.guard(() => s.open(t));
+        }
+      } else if (id == null && s.id == null && input.text.isEmpty) {
+        input.text = drafts['@new'] ?? '';
+      }
+    } catch (_) {
+      /* Local UI preferences must not prevent connecting. */
+    }
+  }
+
+  void setLeft(bool next) {
+    setState(() => left = next);
+    _prefs?.setBool('sidebar', next);
+  }
+
+  void navigateSearch(String text) {
+    query = text;
+    _searchTimer?.cancel();
+    final gen = ++_queryId;
+    setState(() {
+      results = null;
+      _searchError = null;
+    });
+    if (text.isEmpty && !archived) return;
+    _searchTimer = Timer(const Duration(milliseconds: 230), () async {
+      try {
+        final list = await s.searchThreads(text, archived: archived);
+        if (mounted && gen == _queryId) setState(() => results = list);
+      } catch (e) {
+        if (mounted && gen == _queryId) {
+          setState(() => _searchError = displayError(e));
+        }
+      }
+    });
+  }
+
+  Future<void> removeThread(Obj row) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(tr('删除此对话？')),
+        content: Text('将从服务器删除「${titleOf(row)}」。此操作无法撤销。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: Text(tr('取消'))),
+          TextButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: Text(tr('删除')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || ok != true) return;
+    await s.guard(() async {
+      final selected = s.id == row['id'];
+      final navigation = _navigation;
+      await s.deleteThread(row);
+      if (!mounted) return;
+      // A manual new chat also has a null id, but owns a different draft.
+      if (selected && navigation == _navigation && s.id == null) {
+        input.clear();
+        _prefs?.remove('thread:$_scope');
+        show(null);
+      }
+      drafts.remove(row['id']);
+      _mentions.remove(row['id']);
+      navigateSearch(query);
+    });
+  }
+
   String get draftKey => s.id ?? '@new';
   ColorScheme get colors => Theme.of(context).colorScheme;
   Color get soft => colors.onSurface.withValues(alpha: .045);
@@ -40,6 +444,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     HardwareKeyboard.instance.addHandler(keypress);
     s.addListener(update);
     scroll.addListener(recheckRead);
+    subscription = s.api.events.listen(_event);
+    unawaited(restoreWorkspace());
   }
 
   @override
@@ -48,6 +454,10 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     HardwareKeyboard.instance.removeHandler(keypress);
     s.removeListener(update);
     _visible?.cancel();
+    _debounce?.cancel();
+    _searchTimer?.cancel();
+    _live?.cancel();
+    subscription?.cancel();
     input.dispose();
     scroll.dispose();
     focus.dispose();
@@ -88,6 +498,45 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   bool keypress(KeyEvent e) {
+    if (e is KeyDownEvent &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        input.value.composing.isCollapsed) {
+      final kb = HardwareKeyboard.instance;
+      if ((kb.isControlPressed || kb.isMetaPressed) &&
+          !kb.isAltPressed &&
+          !kb.isShiftPressed) {
+        if (e.logicalKey == LogicalKeyboardKey.keyK) {
+          choose(null);
+          return true;
+        }
+        if (e.logicalKey == LogicalKeyboardKey.keyJ) {
+          show(panel == null ? 'launcher' : null);
+          return true;
+        }
+      }
+      if (_match != null && focus.hasFocus) {
+        if (e.logicalKey == LogicalKeyboardKey.escape) {
+          setState(dismissMenu);
+          return true;
+        }
+        if (suggestions.isNotEmpty) {
+          if (e.logicalKey == LogicalKeyboardKey.arrowDown ||
+              e.logicalKey == LogicalKeyboardKey.arrowUp) {
+            setState(
+              () => highlight =
+                  (highlight +
+                      (e.logicalKey == LogicalKeyboardKey.arrowDown ? 1 : -1)) %
+                  suggestions.length,
+            );
+            return true;
+          }
+          if (e.logicalKey == LogicalKeyboardKey.tab) {
+            unawaited(pickSuggestion(suggestions[highlight]));
+            return true;
+          }
+        }
+      }
+    }
     if (e is! KeyDownEvent ||
         e.logicalKey != LogicalKeyboardKey.escape ||
         ModalRoute.of(context)?.isCurrent != true ||
@@ -101,6 +550,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         k.isShiftPressed) {
       return false;
     }
+    if (panel == 'terminal' && !focus.hasFocus) return false;
     if (scaffold.currentState?.isDrawerOpen == true) {
       scaffold.currentState?.closeDrawer();
     } else if (child != null) {
@@ -118,6 +568,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   void back() {
     setState(() {
       selection++;
+      readerCursor = null;
+      _live?.cancel();
+      _live = null;
       child = null;
       detail = [];
       problem = null;
@@ -127,9 +580,19 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
 
   void show(String? next) {
     back();
+    if (['terminal', 'browser', 'files', 'agents'].contains(next)) {
+      lastTool = next!;
+    }
+    if (next == 'terminal') terminalMounted = true;
+    if (next == 'browser') browserMounted = true;
     focus.unfocus();
-    setState(() => panel = next);
+    setState(() {
+      panel = next;
+      width = panelWidths[_widthKey] ?? 400;
+      dismissMenu();
+    });
     if (next == 'agents') unawaited(s.guard(s.loadAgents));
+    if (next == 'info') unawaited(loadWorkspaceContext());
   }
 
   Future<void> inspect(Obj agent) async {
@@ -148,12 +611,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       final row = info['thread'] as Obj;
       if (row['id'] != agent['id'] ||
           row['parentThreadId'] != null && row['parentThreadId'] != s.id) {
-        throw StateError('子会话不匹配');
+        throw StateError(tr('子会话不匹配'));
       }
       final history = await s.history(agent['id']);
       if (mounted && n == selection) {
         child = {...agent, ...row};
         detail = history.items;
+        readerCursor = history.next;
       }
     } catch (e) {
       if (n == selection) problem = displayError(e);
@@ -163,10 +627,18 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   void choose(Obj? row) {
-    if (s.sending || uploading) return;
+    if (s.sending || uploading || s.deleting(row?['id'])) return;
+    s.restoreId = null;
+    _navigation++;
+    terminalMounted = false;
     scaffold.currentState?.closeDrawer();
     show(null);
     drafts[draftKey] = input.text;
+    if (row == null) {
+      _prefs?.remove('thread:$_scope');
+    } else {
+      _prefs?.setString('thread:$_scope', row['id']);
+    }
     input.text = drafts[row?['id'] ?? '@new'] ?? '';
     if (scroll.hasClients) scroll.jumpTo(0);
     if (row == null) {
@@ -180,6 +652,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     final text = input.text, key = draftKey;
     final target = s.id;
     if (s.offline ||
+        s.archived ||
+        s.turn != null && !s.ownsTurn ||
         s.loading ||
         s.sending ||
         s.compacting ||
@@ -188,7 +662,17 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       return;
     }
     try {
+      if (_match?.slash == true &&
+          catalog.containsKey(_match!.query) &&
+          suggestions.isNotEmpty) {
+        await pickSuggestion(
+          suggestions.firstWhere((o) => o['id'] == _match!.query),
+        );
+        return;
+      }
+      dismissMenu();
       await s.send(text);
+      if (s.id != null) _prefs?.setString('thread:$_scope', s.id!);
       if (!mounted) return;
       if (s.id != target && (target != null || text.trim() == '/compact')) {
         return;
@@ -196,6 +680,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       if (input.text == text) {
         input.clear();
         drafts.remove(key);
+        _mentions.remove(key);
       }
       if (scroll.hasClients) scroll.jumpTo(0);
     } catch (e) {
@@ -204,22 +689,32 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> attach() async {
-    if (s.api is! Bridge || uploading) return;
+  Future<void> attach([List<XFile>? dropped]) async {
+    if (s.api is! Bridge ||
+        uploading ||
+        s.sending ||
+        s.loading ||
+        s.offline ||
+        s.archived) {
+      return;
+    }
     setState(() => uploading = true);
     try {
-      final file = await openFile();
-      if (file == null || !mounted) return;
-      if (await file.length() > 25 * 1024 * 1024) {
-        throw const FormatException('文件超过 25 MiB');
-      }
-      final path = await (s.api as Bridge).upload(
-        file.name,
-        await file.readAsBytes(),
-      );
-      if (mounted) {
-        input.text +=
-            '${input.text.isEmpty ? '' : '\n'}Attached file: ${jsonEncode(path)}';
+      final files = dropped ?? await openFiles();
+      final key = draftKey;
+      for (final file in files) {
+        if (!mounted || key != draftKey) return;
+        if (await file.length() > 25 * 1024 * 1024) {
+          throw FormatException(tr('文件超过 25 MiB'));
+        }
+        final path = await (s.api as Bridge).upload(
+          file.name,
+          await file.readAsBytes(),
+        );
+        if (mounted && key == draftKey) {
+          input.text +=
+              '${input.text.isEmpty ? '' : '\n'}Attached file: ${jsonEncode(path)}';
+        }
       }
     } catch (e) {
       s.error = displayError(e);
@@ -262,9 +757,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   Widget nav(bool mobile) {
-    final filtered = s.threads
-        .where((t) => titleOf(t).toLowerCase().contains(query.toLowerCase()))
-        .toList();
+    final filtered =
+        results ??
+        (archived ? <Obj>[] : s.threads)
+            .where(
+              (t) => titleOf(t).toLowerCase().contains(query.toLowerCase()),
+            )
+            .toList();
     final groups = <String?, List<Obj>>{};
     for (final t in filtered) {
       (groups[group(t)] ??= []).add(t);
@@ -322,11 +821,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         ),
       ),
     );
-    Widget thread(Obj t) => row(
-      titleOf(t),
-      () => choose(t),
-      selected: s.id == t['id'],
-      leading: badge([t], single: true),
+    Widget thread(Obj t) => GestureDetector(
+      onLongPress: () => removeThread(t),
+      onSecondaryTap: () => removeThread(t),
+      child: row(
+        titleOf(t),
+        () => choose(t),
+        selected: s.id == t['id'],
+        leading: badge([t], single: true),
+      ),
     );
     Widget heading(String name) => Padding(
       padding: const EdgeInsets.fromLTRB(18, 17, 8, 6),
@@ -350,20 +853,25 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
             child: Row(
               children: [
                 const SizedBox(width: 6),
-                icon(Icons.view_sidebar_outlined, '收起侧栏', () {
+                icon(Icons.view_sidebar_outlined, tr('收起侧栏'), () {
                   if (mobile) {
                     scaffold.currentState?.closeDrawer();
                   } else {
-                    setState(() => left = false);
+                    setLeft(false);
                   }
                 }),
                 const Spacer(),
                 icon(
                   Icons.search,
-                  '搜索对话',
+                  tr('搜索对话'),
                   () => setState(() {
                     search = !search;
                     query = '';
+                    results = null;
+                    _searchError = null;
+                    archived = false;
+                    _queryId++;
+                    _searchTimer?.cancel();
                   }),
                 ),
                 const SizedBox(width: 6),
@@ -375,15 +883,19 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: TextField(
                 autofocus: true,
-                onChanged: (v) => setState(() => query = v),
-                decoration: const InputDecoration(
-                  hintText: '搜索已加载的对话',
+                onChanged: navigateSearch,
+                decoration: InputDecoration(
+                  suffixIcon: icon(Icons.inventory_2_outlined, tr('已归档'), () {
+                    archived = !archived;
+                    navigateSearch(query);
+                  }, selected: archived),
+                  hintText: archived ? tr('搜索已归档对话') : tr('搜索全部对话'),
                   isDense: true,
                 ),
               ),
             ),
           row(
-            '新对话',
+            tr('新对话'),
             () => choose(null),
             leading: const Icon(Icons.add, size: 20),
             bold: true,
@@ -394,7 +906,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               child: ListView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 children: [
-                  heading('项目'),
+                  if (_searchError != null) Text(_searchError!),
+                  if (groups.keys.any((k) => k != null)) heading(tr('项目')),
                   for (final g in groups.entries)
                     if (g.key != null) ...[
                       row(
@@ -402,9 +915,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                             s.projects
                                 .where((p) => p['id'] == g.key)
                                 .firstOrNull?['name'] ??
-                            '项目',
+                            tr('项目'),
                         () => setState(() {
                           if (!folded.add(g.key!)) folded.remove(g.key);
+                          _prefs?.setStringList(
+                            'folded:$_scope',
+                            folded.toList(),
+                          );
                         }),
                         leading: const Icon(Icons.folder_outlined, size: 18),
                         bold: true,
@@ -426,46 +943,149 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                         for (final t in g.value) thread(t),
                     ],
                   if (groups[null] != null) ...[
-                    heading('对话'),
+                    heading(tr('对话')),
                     for (final t in groups[null]!) thread(t),
                   ],
-                  if (s.cursor != null)
+                  if (s.cursor != null && results == null && !archived)
                     TextButton(
                       onPressed: () => s.guard(() => s.load(more: true)),
-                      child: const Text('加载更早的对话'),
+                      child: Text(tr('加载更早的对话')),
                     ),
                 ],
               ),
             ),
           ),
           const Divider(height: 1),
-          row(
-            '设置',
-            settings,
-            leading: const Icon(Icons.settings_outlined, size: 18),
-            trailing: icon(Icons.refresh, '刷新', () => s.guard(s.sync)),
-          ),
+          if (widget.prefs != null)
+            Row(
+              children: [
+                Expanded(
+                  child: AccountFooter(session: s, onSettings: settings),
+                ),
+                if (widget.onSwitch != null)
+                  icon(
+                    Icons.switch_account_outlined,
+                    widget.prefs?.language == 'en' ? 'Switch account' : '切换账户',
+                    switchAccount,
+                  ),
+              ],
+            )
+          else
+            row(
+              tr('设置'),
+              settings,
+              leading: const Icon(Icons.settings_outlined, size: 18),
+              trailing: icon(Icons.refresh, tr('刷新'), () => s.guard(s.sync)),
+            ),
           const SizedBox(height: 6),
         ],
       ),
     );
   }
 
+  Future<void> switchAccount() async {
+    if (s.sending || uploading) {
+      notice(
+        widget.prefs?.language == 'en'
+            ? 'Wait for the current send or upload.'
+            : '请等待发送或上传结束。',
+      );
+      return;
+    }
+    if (terminalMounted) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: Text(
+            widget.prefs?.language == 'en'
+                ? 'Switch and close this terminal?'
+                : '切换账户并关闭此终端？',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c),
+              child: Text(tr('取消')),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: Text(tr('确认')),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    drafts[draftKey] = input.text;
+    try {
+      await widget.onSwitch?.call();
+    } catch (_) {
+      if (mounted) notice('无法保存账户设置');
+      return;
+    }
+    if (!mounted) return;
+    final nav = Navigator.of(context);
+    scaffold.currentState?.closeDrawer();
+    if (ModalRoute.of(context)?.isCurrent == true) nav.pop();
+  }
+
   Future<void> settings() async {
+    if (widget.prefs != null) {
+      scaffold.currentState?.closeDrawer();
+      final prefs = widget.prefs!;
+      final was = prefs.notifications;
+      final disconnect = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (c) => SettingsScreen(
+            session: s,
+            prefs: prefs,
+            switchAccount: widget.onSwitch == null
+                ? null
+                : () => Navigator.pop(c, false),
+            disconnect: () {
+              Navigator.of(
+                c,
+              ).popUntil((r) => r.settings.name == '/settings' || r.isFirst);
+              if (c.mounted && ModalRoute.of(c)?.isCurrent == true) {
+                Navigator.pop(c, true);
+              }
+            },
+          ),
+          settings: const RouteSettings(name: '/settings'),
+        ),
+      );
+      if (!mounted) return;
+      if (disconnect == false) {
+        await switchAccount();
+        return;
+      }
+      if (disconnect == true) {
+        try {
+          await widget.forget?.call();
+        } catch (_) {
+          if (mounted) notice('设备未能清除保存的会话，请在系统设置中重试。');
+        }
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+      if (!was && prefs.notifications) await alerts.enable();
+      update();
+      return;
+    }
     final exit = await showDialog<bool>(
       context: context,
       builder: (c) => SimpleDialog(
-        title: const Text('设置'),
+        title: Text(tr('设置')),
         children: [
           ListTile(
-            title: const Text('服务器'),
+            title: Text(tr('服务器')),
             subtitle: Text(
               s.api is Bridge ? (s.api as Bridge).base.origin : 'WebUI',
             ),
           ),
           ListTile(
             leading: const Icon(Icons.logout),
-            title: const Text('断开连接'),
+            title: Text(tr('断开连接')),
             onTap: () => Navigator.pop(c, true),
           ),
         ],
@@ -478,8 +1098,12 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   Future<void> projects() async {
+    final old = s.id;
     String term = '';
     final choices = s.projects;
+    bool creating = false, waiting = false;
+    String name = "";
+    String? message;
     final value = await showDialog<Obj>(
       context: context,
       builder: (c) => StatefulBuilder(
@@ -497,28 +1121,78 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               children: [
                 TextField(
                   onChanged: (x) => refresh(() => term = x),
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     prefixIcon: Icon(Icons.search),
-                    hintText: '搜索项目',
+                    hintText: tr('搜索项目'),
                     border: InputBorder.none,
                   ),
                 ),
-                for (final p in choices)
-                  if (titleOf(p).toLowerCase().contains(term.toLowerCase()))
-                    ListTile(
-                      leading: const Icon(Icons.folder_outlined),
-                      title: Text(titleOf(p)),
-                      trailing: p['path'] == s.project?['path']
-                          ? const Icon(Icons.check)
-                          : null,
-                      onTap: () => Navigator.pop(c, p),
+                if (creating) ...[
+                  TextField(
+                    autofocus: true,
+                    maxLength: 80,
+                    onChanged: (v) => name = v,
+                    decoration: InputDecoration(
+                      labelText: tr('项目名称'),
+                      errorText: message,
                     ),
-                const Divider(),
-                ListTile(
-                  title: const Text('不在项目中'),
-                  leading: const Icon(Icons.chat_bubble_outline),
-                  onTap: () => Navigator.pop(c, <String, dynamic>{}),
-                ),
+                  ),
+                  Row(
+                    children: [
+                      TextButton(
+                        onPressed: waiting
+                            ? null
+                            : () => refresh(() => creating = false),
+                        child: Text(tr('取消')),
+                      ),
+                      FilledButton(
+                        onPressed: waiting
+                            ? null
+                            : () async {
+                                if (name.trim().isEmpty) return;
+                                refresh(() => waiting = true);
+                                try {
+                                  final p = await s.createProject(name.trim());
+                                  if (c.mounted) Navigator.pop(c, p);
+                                } catch (e) {
+                                  if (c.mounted) {
+                                    refresh(() {
+                                      waiting = false;
+                                      message = displayError(e);
+                                    });
+                                  }
+                                }
+                              },
+                        child: Text(tr('创建')),
+                      ),
+                    ],
+                  ),
+                ] else ...[
+                  for (final p in choices)
+                    if (titleOf(p).toLowerCase().contains(term.toLowerCase()))
+                      ListTile(
+                        leading: const Icon(Icons.folder_outlined),
+                        title: Text(titleOf(p)),
+                        trailing:
+                            (p['id'] != null
+                                ? (p['id'] == s.project?['id'])
+                                : (p['path'] == s.project?['path']))
+                            ? const Icon(Icons.check)
+                            : null,
+                        onTap: () => Navigator.pop(c, p),
+                      ),
+                  const Divider(),
+                  ListTile(
+                    leading: const Icon(Icons.add),
+                    title: Text(tr('新建项目')),
+                    onTap: () => refresh(() => creating = true),
+                  ),
+                  ListTile(
+                    title: Text(tr('不在项目中')),
+                    leading: const Icon(Icons.chat_bubble_outline),
+                    onTap: () => Navigator.pop(c, <String, dynamic>{}),
+                  ),
+                ],
               ],
             ),
           ),
@@ -526,23 +1200,71 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       ),
     );
     if (value != null && mounted) {
+      if (s.id != old) return;
+      if (old != null) choose(null);
       setState(() => s.project = value.isEmpty ? null : value);
+    }
+  }
+
+  Obj? workspaceContext;
+  Future<void> loadWorkspaceContext() async {
+    final key = s.id, root = s.current?['cwd'] ?? s.project?['path'];
+    workspaceContext = null;
+    if (root == null || s.api is! WebApi) return;
+    try {
+      final data = await (s.api as WebApi).getJson('/api/workspace/context', {
+        'cwd': root,
+      });
+      if (mounted &&
+          key == s.id &&
+          root == (s.current?['cwd'] ?? s.project?['path'])) {
+        setState(() => workspaceContext = data);
+      }
+    } catch (_) {
+      /* Not all thread roots are available to the gateway. */
     }
   }
 
   Future<void> permissions() async {
     final key = s.id;
+    final catalog = s.api is Bridge
+        ? s.api
+              .call('permissionProfile/list', {
+                'cwd':
+                    s.current?['cwd'] ?? s.project?['path'] ?? s.config['home'],
+                'limit': 100,
+              })
+              .catchError((Object _) => <String, dynamic>{})
+        : Future.value(<String, dynamic>{});
     final mode = await showDialog<String>(
       context: context,
       builder: (c) => SimpleDialog(
-        title: const Text('权限'),
+        title: Text(tr('权限')),
         children: [
           for (final m in accessNames.entries)
-            ListTile(
-              title: Text(m.value),
-              trailing: m.key == s.access ? const Icon(Icons.check) : null,
-              onTap: () => Navigator.pop(c, m.key),
+            if (m.key != 'full-access' ||
+                widget.prefs?.showFullAccess != false ||
+                s.access == m.key)
+              ListTile(
+                title: Text(m.value),
+                trailing: m.key == s.access ? const Icon(Icons.check) : null,
+                onTap: () => Navigator.pop(c, m.key),
+              ),
+          FutureBuilder<Obj>(
+            future: catalog,
+            builder: (_, snap) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final p in rows(snap.data?['data']))
+                  if (p['name'] is String && p['allowed'] == false)
+                    ListTile(
+                      enabled: false,
+                      title: Text(p['name']),
+                      subtitle: const Text('此网关不支持选择此配置'),
+                    ),
+              ],
             ),
+          ),
         ],
       ),
     );
@@ -551,16 +1273,16 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       final ok = await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
-          title: const Text('为此会话开启完全访问？'),
-          content: const Text('Codex 将不受沙盒限制，且不再请求审批。正在执行的任务不会改变权限。'),
+          title: Text(tr('为此会话开启完全访问？')),
+          content: Text('Codex 将不受沙盒限制，且不再请求审批。正在执行的任务不会改变权限。'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(c),
-              child: const Text('取消'),
+              child: Text(tr('取消')),
             ),
             TextButton(
               onPressed: () => Navigator.pop(c, true),
-              child: const Text('开启完全访问'),
+              child: Text(tr('开启完全访问')),
             ),
           ],
         ),
@@ -570,16 +1292,16 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     await s.guard(() => s.setAccess(mode));
   }
 
-  static const accessNames = {
-    'default': '请求审批',
-    'guardian-approvals': '自动审核',
-    'full-access': '完全访问',
+  Map<String, String> get accessNames => {
+    'default': tr('请求审批'),
+    'guardian-approvals': tr('自动审核'),
+    'full-access': tr('完全访问'),
   };
   Future<void> models() async {
     final value = await showDialog<Obj>(
       context: context,
       builder: (c) => SimpleDialog(
-        title: const Text('模型与推理强度'),
+        title: Text(tr('模型与推理强度')),
         children: [
           for (final m in s.models)
             if (m['hidden'] != true)
@@ -608,10 +1330,33 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     );
     if (value != null && mounted) {
       setState(() {
-        s.model = value['model'];
-        s.effort = value['effort'];
+        s.selectModel(value['model'], value['effort']);
       });
     }
+  }
+
+  Widget usageMeter() {
+    final p = usage[s.id],
+        window = p?['modelContextWindow'],
+        tokens = p?['last']?['totalTokens'];
+    if (window is! num || tokens is! num || window <= 0) {
+      return const SizedBox();
+    }
+    final ratio = (tokens / window).clamp(0.0, 1.0);
+    return Tooltip(
+      message: '上下文 $tokens / $window · ${(ratio * 100).round()}%',
+      child: Padding(
+        padding: const EdgeInsets.all(5),
+        child: SizedBox.square(
+          dimension: 17,
+          child: CircularProgressIndicator(
+            value: ratio,
+            backgroundColor: soft,
+            strokeWidth: 2,
+          ),
+        ),
+      ),
+    );
   }
 
   Widget composer(bool mobile) {
@@ -620,10 +1365,16 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         (s.model == null
             ? s.models.where((m) => m['isDefault'] == true).firstOrNull
             : null);
-    final name = info?['displayName'] ?? s.model ?? '默认模型';
+    final name = info?['displayName'] ?? s.model ?? tr('默认模型');
     final level = s.effort ?? info?['defaultReasoningEffort'];
     final locked =
-        s.sending || s.loading || s.offline || uploading || s.compacting;
+        s.sending ||
+        s.loading ||
+        s.offline ||
+        uploading ||
+        s.compacting ||
+        s.archived ||
+        s.turn != null && !s.ownsTurn;
     return Padding(
       padding: EdgeInsets.fromLTRB(
         mobile ? 8 : 20,
@@ -634,18 +1385,39 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (suggestions.isNotEmpty || suggestionNote != null) menu(),
+          if (mentions.isNotEmpty || _plans.contains(draftKey))
+            SizedBox(
+              height: 42,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: [
+                  if (_plans.contains(draftKey))
+                    InputChip(
+                      label: Text(tr('计划模式')),
+                      onDeleted: () => setState(() => _plans.remove(draftKey)),
+                    ),
+                  for (final token in mentions)
+                    InputChip(
+                      label: Text(token),
+                      deleteButtonTooltipMessage: tr('移除引用'),
+                      onDeleted: () => setState(() => mentions.remove(token)),
+                    ),
+                ],
+              ),
+            ),
           if (s.current == null)
             Row(
               children: [
                 const SizedBox(width: 8),
                 const Icon(Icons.computer_outlined, size: 16),
-                const Text('  这台电脑  ', style: TextStyle(fontSize: 13)),
+                Text(tr('  这台电脑  '), style: TextStyle(fontSize: 13)),
                 Flexible(
                   child: TextButton.icon(
                     onPressed: locked ? null : projects,
                     icon: const Icon(Icons.folder_outlined, size: 16),
                     label: Text(
-                      s.project == null ? '不在项目中' : titleOf(s.project!),
+                      s.project == null ? tr('不在项目中') : titleOf(s.project!),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
@@ -673,11 +1445,17 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               children: [
                 Focus(
                   onKeyEvent: (_, e) {
-                    if (mobile ||
-                        e is! KeyDownEvent ||
+                    if (e is! KeyDownEvent ||
                         e.logicalKey != LogicalKeyboardKey.enter ||
                         HardwareKeyboard.instance.isShiftPressed ||
                         !input.value.composing.isCollapsed) {
+                      return KeyEventResult.ignored;
+                    }
+                    if (_match != null && suggestions.isNotEmpty) {
+                      unawaited(pickSuggestion(suggestions[highlight]));
+                      return KeyEventResult.handled;
+                    }
+                    if (mobile || widget.prefs?.submitOnEnter == false) {
                       return KeyEventResult.ignored;
                     }
                     unawaited(send());
@@ -685,6 +1463,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                   },
                   child: TextField(
                     key: const Key('draft'),
+                    readOnly: s.archived,
+                    onChanged: draftChanged,
                     controller: input,
                     focusNode: focus,
                     minLines: 1,
@@ -699,11 +1479,17 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       isDense: true,
                       contentPadding: const EdgeInsets.all(10),
                       border: InputBorder.none,
-                      hintText: s.turn != null
-                          ? '追加指令'
+                      hintText: s.archived
+                          ? tr('归档对话仅供查看')
+                          : s.turn != null && !s.ownsTurn && !s.compacting
+                          ? tr('其他客户端正在执行此轮')
+                          : _plans.contains(draftKey)
+                          ? tr('描述需要规划的任务…')
+                          : s.turn != null
+                          ? tr('追加指令')
                           : s.id == null
-                          ? '有什么可以帮你？'
-                          : '继续提问…',
+                          ? tr('有什么可以帮你？')
+                          : tr('继续提问…'),
                     ),
                   ),
                 ),
@@ -711,8 +1497,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                   children: [
                     icon(
                       Icons.add_circle_outline,
-                      '添加附件',
-                      locked ? null : attach,
+                      tr('添加附件'),
+                      locked ? null : () => attach(),
                     ),
                     icon(
                       s.access == 'full-access'
@@ -761,31 +1547,44 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    if (s.turn != null)
+                    usageMeter(),
+                    if (MediaQuery.sizeOf(context).width > 365)
                       icon(
-                        Icons.stop_rounded,
-                        '停止',
-                        () => s.guard(s.stop),
-                        selected: true,
+                        Icons.mic_none,
+                        tr('听写'),
+                        () => notice(tr('请使用系统键盘的听写功能。')),
                       ),
                     ValueListenableBuilder(
                       valueListenable: input,
                       builder: (_, value, _) {
-                        final enabled = !locked && value.text.trim().isNotEmpty;
+                        final stop =
+                            s.turn != null &&
+                            (value.text.trim().isEmpty || s.compacting);
+                        final enabled = stop
+                            ? !s.offline && (s.ownsTurn || s.compacting)
+                            : !locked && value.text.trim().isNotEmpty;
                         return SizedBox.square(
                           dimension: 36,
                           child: IconButton.filled(
                             padding: EdgeInsets.zero,
-                            tooltip: s.turn != null ? '追加指令' : '发送',
+                            tooltip: stop
+                                ? tr('停止')
+                                : s.turn != null
+                                ? tr('追加指令')
+                                : tr('发送'),
                             style: IconButton.styleFrom(
                               backgroundColor: colors.onSurface,
                               foregroundColor: colors.surface,
                               disabledBackgroundColor: colors.onSurface
                                   .withValues(alpha: .14),
                             ),
-                            onPressed: enabled ? send : null,
+                            onPressed: enabled
+                                ? (stop ? () => s.guard(s.stop) : send)
+                                : null,
                             icon: Icon(
-                              s.turn != null
+                              stop
+                                  ? Icons.stop_rounded
+                                  : s.turn != null
                                   ? Icons.subdirectory_arrow_left
                                   : Icons.arrow_upward,
                               size: 21,
@@ -804,6 +1603,90 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     );
   }
 
+  static const _tools = {
+    'review': ('Review', Icons.difference_outlined),
+    'terminal': ('Terminal', Icons.terminal),
+    'browser': ('Browser', Icons.public),
+    'files': ('Files', Icons.folder_outlined),
+    'agents': ('Subagents', Icons.account_tree_outlined),
+  };
+  String lastTool = 'agents';
+  bool terminalMounted = false, browserMounted = false;
+  Widget toolTabs() => Material(
+    color: colors.surface,
+    child: Column(
+      children: [
+        SizedBox(
+          height: 48,
+          child: Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final key in ['launcher', 'review', lastTool])
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            backgroundColor: panel == key ? soft : null,
+                            foregroundColor: colors.onSurface,
+                          ),
+                          onPressed: () => show(key),
+                          child: Text(
+                            key == 'launcher' ? tr('新标签页') : _tools[key]!.$1,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              icon(Icons.add, tr('新标签页'), () => show('launcher')),
+              icon(Icons.close, tr('关闭面板'), () => show(null)),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (terminalMounted)
+                Offstage(
+                  offstage: panel != 'terminal',
+                  child: TerminalPane(session: s, visible: panel == 'terminal'),
+                ),
+              if (browserMounted)
+                Offstage(
+                  offstage: panel != 'browser',
+                  child: const BrowserPane(),
+                ),
+              if (panel == 'launcher')
+                ListView(
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    for (final entry in _tools.entries)
+                      ListTile(
+                        leading: Icon(entry.value.$2),
+                        title: Text(entry.value.$1),
+                        onTap: () => show(entry.key),
+                      ),
+                  ],
+                ),
+              if (panel == 'files')
+                FilesPane(
+                  key: ValueKey((s.id, s.project?['path'])),
+                  saveFile: saveBytes,
+                  session: s,
+                ),
+              if (panel == 'review')
+                ReviewPane(key: ValueKey(s.id), session: s),
+              if (panel == 'agents') right(),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
   Widget right() {
     final summary = panel == 'info';
     return Material(
@@ -816,11 +1699,11 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               children: [
                 const SizedBox(width: 12),
                 if (child != null)
-                  icon(Icons.chevron_left, '返回子 Agent 列表', back),
+                  icon(Icons.chevron_left, tr('返回子 Agent 列表'), back),
                 Expanded(
                   child: Text(
                     summary
-                        ? '会话信息'
+                        ? tr('会话信息')
                         : child != null
                         ? titleOf(child!)
                         : 'Subagents',
@@ -830,11 +1713,11 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                 if (!summary)
                   icon(
                     Icons.refresh,
-                    '刷新面板',
+                    tr('刷新面板'),
                     () =>
                         child == null ? s.guard(s.loadAgents) : inspect(child!),
                   ),
-                icon(Icons.close, '关闭面板', () => show(null)),
+                if (summary) icon(Icons.close, tr('关闭面板'), () => show(null)),
               ],
             ),
           ),
@@ -845,26 +1728,34 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                     children: [
                       ListTile(
                         title: Text(
-                          s.current == null ? '新对话' : titleOf(s.current!),
+                          s.current == null ? tr('新对话') : titleOf(s.current!),
                         ),
                         subtitle: Text(
                           s.current?['sidebarProject']?['name'] ??
                               s.project?['name'] ??
-                              '不在项目中',
+                              tr('不在项目中'),
                         ),
                       ),
+                      if (workspaceContext != null)
+                        ListTile(
+                          leading: const Icon(Icons.account_tree_outlined),
+                          title: Text(workspaceContext!['branch'] ?? '—'),
+                          subtitle: Text(
+                            workspaceContext!['environment'] ?? '',
+                          ),
+                        ),
                       ListTile(
-                        title: const Text('模型'),
+                        title: Text(tr('模型')),
                         subtitle: Text(
-                          [s.model ?? '默认', ?s.effort].join(' · '),
+                          [s.model ?? tr('默认'), ?s.effort].join(' · '),
                         ),
                       ),
                       ListTile(
-                        title: const Text('权限选择'),
+                        title: Text(tr('权限选择')),
                         subtitle: Text(accessNames[s.access]!),
                       ),
                       ListTile(
-                        title: const Text('压缩上下文'),
+                        title: Text(tr('压缩上下文')),
                         leading: const Icon(Icons.compress),
                         enabled:
                             s.id != null && s.turn == null && !s.compacting,
@@ -873,8 +1764,34 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                           unawaited(s.guard(s.compact));
                         },
                       ),
+                      if (s.id != null)
+                        ListTile(
+                          title: Text(tr('会话 ID')),
+                          subtitle: SelectableText(s.id!),
+                        ),
+                      if (usage[s.id] != null)
+                        ListTile(
+                          leading: usageMeter(),
+                          title: Text(
+                            "上下文 ${usage[s.id]?['last']?['totalTokens'] ?? '—'} / ${usage[s.id]?['modelContextWindow'] ?? '—'}",
+                          ),
+                        ),
+                      for (final step in plans[s.id] ?? <Obj>[])
+                        ListTile(
+                          title: Text(step['step'] ?? ''),
+                          leading: Icon(
+                            step['status'] == 'completed'
+                                ? Icons.check_circle_outline
+                                : Icons.circle_outlined,
+                          ),
+                        ),
+                      if (s.agents.isNotEmpty)
+                        ListTile(
+                          title: Text('Subagents · ${s.agents.length}'),
+                          onTap: () => show('agents'),
+                        ),
                       ListTile(
-                        title: const Text('刷新会话'),
+                        title: Text(tr('刷新会话')),
                         leading: const Icon(Icons.refresh),
                         onTap: () => s.guard(s.sync),
                       ),
@@ -885,9 +1802,16 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       ? const Center(child: CircularProgressIndicator())
                       : problem != null
                       ? Center(child: Text(problem!))
-                      : Transcript(api: s.api, thread: child!, turns: detail)
+                      : Transcript(
+                          api: s.api,
+                          thread: child!,
+                          turns: detail,
+                          earlier: readerCursor == null
+                              ? null
+                              : () => refreshChild(earlier: true),
+                        )
                 : s.agents.isEmpty
-                ? const Center(child: Text('暂无子 Agent'))
+                ? Center(child: Text(tr('暂无子 Agent')))
                 : ListView(
                     children: [
                       for (final a in s.agents)
@@ -915,19 +1839,49 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   Widget approval(Obj req) {
     final p = req['params'];
     final permissions = req['method'] == 'item/permissions/requestApproval';
-    final decisions = p['availableDecisions'];
-    Widget button(bool yes) => TextButton(
+    final decisions = approvalChoices(req);
+    Widget button(MapEntry<String, Obj> choice) => TextButton(
       onPressed: () => s.guard(() async {
-        if (p['threadId'] != s.id) return;
-        s.api.answer(
-          req['id'],
-          permissions
-              ? {'permissions': yes ? p['permissions'] : {}, 'scope': 'turn'}
-              : {'decision': yes ? 'accept' : 'decline'},
-        );
+        if (p['threadId'] != s.id || !s.pending.contains(req)) return;
+        final id = req['id'] as int;
+        if (choice.key.contains('规则')) {
+          final ok = await showDialog<bool>(
+            context: context,
+            builder: (c) => AlertDialog(
+              title: Text(choice.key),
+              content: SingleChildScrollView(
+                child: SelectableText(
+                  const JsonEncoder.withIndent('  ').convert(choice.value),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(c),
+                  child: Text(tr('取消')),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(c, true),
+                  child: Text(tr('确认')),
+                ),
+              ],
+            ),
+          );
+          if (ok != true ||
+              !mounted ||
+              p['threadId'] != s.id ||
+              !s.pending.contains(req)) {
+            return;
+          }
+        }
+        final api = s.api;
+        if (api is Bridge) {
+          await api.respond(id, choice.value);
+        } else {
+          api.answer(id, choice.value);
+        }
         await s.loadPending();
       }),
-      child: Text(yes ? '仅允许本次' : '拒绝'),
+      child: Text(tr(choice.key)),
     );
     return Card(
       child: Padding(
@@ -935,13 +1889,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('等待审批', style: TextStyle(fontWeight: FontWeight.bold)),
+            Text(tr('等待审批'), style: TextStyle(fontWeight: FontWeight.bold)),
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 88),
               child: SingleChildScrollView(
                 child: SelectableText(
                   [
                     p['reason'],
+                    p['grantRoot'],
+                    p['networkApprovalContext'],
                     p['command'],
                     p['cwd'],
                     if (permissions) p['permissions'],
@@ -949,13 +1905,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                 ),
               ),
             ),
-            Row(
-              children: [
-                if (decisions == null || decisions.contains('decline'))
-                  button(false),
-                if (decisions == null || decisions.contains('accept'))
-                  button(true),
-              ],
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final option in decisions.entries) button(option),
+                ],
+              ),
             ),
           ],
         ),
@@ -979,15 +1935,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                   backgroundColor: s.failures.isNotEmpty
                       ? colors.error
                       : colors.primary,
-                  child: icon(Icons.view_sidebar_outlined, '会话列表', () {
+                  child: icon(Icons.view_sidebar_outlined, tr('会话列表'), () {
                     if (mobile) {
                       scaffold.currentState?.openDrawer();
                     } else {
-                      setState(() => left = true);
+                      setLeft(true);
                     }
                   }),
                 ),
-                icon(Icons.search, '搜索', () {
+                icon(Icons.search, tr('搜索'), () {
                   setState(() {
                     search = true;
                     left = true;
@@ -1004,7 +1960,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       : CrossAxisAlignment.start,
                   children: [
                     Text(
-                      t == null ? '新对话' : titleOf(t),
+                      t == null ? tr('新对话') : titleOf(t),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -1027,15 +1983,21 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               ),
               icon(
                 Icons.info_outline,
-                '会话信息',
+                tr('会话信息'),
                 () => show(panel == 'info' ? null : 'info'),
                 selected: panel == 'info',
               ),
               icon(
                 Icons.vertical_split_outlined,
-                '子 Agent',
-                () => show(panel == 'agents' ? null : 'agents'),
-                selected: panel == 'agents',
+                tr('子 Agent'),
+                () => show(
+                  panel != null && panel != 'info'
+                      ? null
+                      : s.agents.isNotEmpty
+                      ? 'agents'
+                      : 'launcher',
+                ),
+                selected: panel != null && panel != 'info',
               ),
               const SizedBox(width: 5),
             ],
@@ -1054,9 +2016,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                     children: [
                       Expanded(
                         child: t == null
-                            ? const Center(
+                            ? Center(
                                 child: Text(
-                                  '有什么可以帮你？',
+                                  tr('有什么可以帮你？'),
                                   style: TextStyle(
                                     fontSize: 23,
                                     fontWeight: FontWeight.w600,
@@ -1070,6 +2032,21 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                 api: s.api,
                                 thread: t,
                                 turns: s.turns,
+                                agents: s.agents,
+                                onAgent: (id) {
+                                  final t = s.agents
+                                      .where((a) => a['id'] == id)
+                                      .firstOrNull;
+                                  show('agents');
+                                  if (t != null) unawaited(inspect(t));
+                                },
+                                onFile: (path) =>
+                                    previewReference(context, s, path),
+                                onQuote: (text) {
+                                  input.text +=
+                                      '${input.text.isEmpty ? '' : '\n'}> ${text.replaceAll('\n', '\n> ')}\n';
+                                  focus.requestFocus();
+                                },
                                 scroll: scroll,
                                 earlier: s.older == null
                                     ? null
@@ -1088,15 +2065,22 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                             label: Text('${s.agents.length} 个子 Agent  ›'),
                           ),
                         ),
-                      if (s.pending.isNotEmpty && !tiny)
-                        approval(s.pending.first),
+                      if (s.pending.isNotEmpty)
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: b.maxHeight * .35,
+                          ),
+                          child: SingleChildScrollView(
+                            child: approval(s.pending.first),
+                          ),
+                        ),
                       if (s.error != null || s.offline)
                         Row(
                           children: [
                             const SizedBox(width: 12),
                             Expanded(
                               child: Text(
-                                s.error ?? '连接中断，正在重连…',
+                                s.error ?? tr('连接中断，正在重连…'),
                                 maxLines: tiny ? 1 : 3,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -1105,15 +2089,16 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                 ),
                               ),
                             ),
-                            icon(
-                              Icons.refresh,
-                              '重新连接',
-                              () => s.offline ? s.reconnect() : s.guard(s.sync),
-                            ),
+                            icon(Icons.refresh, tr('重新连接'), () {
+                              widget.onRetryLogin?.call();
+                              unawaited(
+                                s.offline ? s.reconnect() : s.guard(s.sync),
+                              );
+                            }),
                             if (!s.offline)
                               icon(
                                 Icons.close,
-                                '关闭提示',
+                                tr('关闭提示'),
                                 () => setState(() => s.error = null),
                               ),
                           ],
@@ -1136,13 +2121,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                               const SizedBox(width: 8),
                               Text(
                                 uploading
-                                    ? '正在上传'
+                                    ? tr('正在上传')
                                     : s.retry ??
                                           (s.compacting
-                                              ? '压缩中'
+                                              ? tr('压缩中')
                                               : s.started
-                                              ? '执行中'
-                                              : '等待 Codex 开始'),
+                                              ? tr('执行中')
+                                              : tr('等待 Codex 开始')),
                                 style: const TextStyle(fontSize: 13),
                               ),
                             ],
@@ -1151,7 +2136,18 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       Flexible(
                         flex: 0,
                         child: ConstrainedBox(
-                          constraints: BoxConstraints(maxHeight: b.maxHeight),
+                          constraints: BoxConstraints(
+                            maxHeight: math.max(
+                              0,
+                              b.maxHeight -
+                                  (s.pending.isNotEmpty
+                                      ? b.maxHeight * .35
+                                      : 0) -
+                                  (s.error != null || s.offline ? 62 : 0) -
+                                  (s.agents.isNotEmpty && !tiny ? 48 : 0) -
+                                  (tiny ? 0 : 28),
+                            ),
+                          ),
                           child: SingleChildScrollView(
                             reverse: true,
                             child: composer(mobile),
@@ -1171,54 +2167,84 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final mobile = MediaQuery.sizeOf(context).width < 800;
+    final mobile =
+        MediaQuery.sizeOf(context).width < 800 ||
+        (MediaQuery.sizeOf(context).width < 960 &&
+            MediaQuery.sizeOf(context).height < 540);
     final side = !mobile && left;
     final available = MediaQuery.sizeOf(context).width - (side ? 274 : 0);
     final overlay = available < 815 || mobile;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) recheckRead();
     });
-    return Scaffold(
-      onDrawerChanged: (_) => recheckRead(),
-      key: scaffold,
-      drawer: mobile
-          ? Drawer(
-              width: math.min(326, MediaQuery.sizeOf(context).width * .83),
-              shape: const RoundedRectangleBorder(),
-              child: SafeArea(child: nav(true)),
-            )
-          : null,
-      body: SafeArea(
-        child: Stack(
-          children: [
-            Row(
-              children: [
-                if (side) SizedBox(width: 274, child: nav(false)),
-                Expanded(child: chat(mobile)),
-                if (panel != null && !overlay) ...[
-                  MouseRegion(
-                    cursor: SystemMouseCursors.resizeColumn,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onDoubleTap: () => setState(() => width = 400),
-                      onHorizontalDragUpdate: (d) => setState(
-                        () => width = (width - d.delta.dx).clamp(
-                          270,
-                          available - 540,
+    return DropTarget(
+      onDragDone: (d) {
+        if (panel == null && !uploading && !s.sending && !s.loading) {
+          unawaited(attach(d.files));
+        }
+      },
+      child: Scaffold(
+        onDrawerChanged: (_) => recheckRead(),
+        key: scaffold,
+        drawer: mobile
+            ? Drawer(
+                width: math.min(326, MediaQuery.sizeOf(context).width * .83),
+                shape: const RoundedRectangleBorder(),
+                child: SafeArea(child: nav(true)),
+              )
+            : null,
+        body: SafeArea(
+          child: Stack(
+            children: [
+              Row(
+                children: [
+                  if (side) SizedBox(width: 274, child: nav(false)),
+                  Expanded(
+                    child: ExcludeFocus(
+                      excluding: overlay && panel != null,
+                      child: ExcludeSemantics(
+                        excluding: overlay && panel != null,
+                        child: IgnorePointer(
+                          ignoring: overlay && panel != null,
+                          child: chat(mobile),
                         ),
                       ),
-                      child: const VerticalDivider(width: 8, thickness: 1),
                     ),
                   ),
-                  SizedBox(
-                    width: width.clamp(270, available - 540),
-                    child: right(),
-                  ),
+                  if (panel != null && !overlay) ...[
+                    MouseRegion(
+                      cursor: SystemMouseCursors.resizeColumn,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onHorizontalDragEnd: (_) {
+                          panelWidths[_widthKey] = width;
+                          _prefs?.setDouble(_widthKey, width);
+                        },
+                        onDoubleTap: () => setState(() {
+                          width = 400;
+                          panelWidths[_widthKey] = width;
+                          _prefs?.setDouble(_widthKey, width);
+                        }),
+                        onHorizontalDragUpdate: (d) => setState(
+                          () => width = (width - d.delta.dx).clamp(
+                            270,
+                            available - 540,
+                          ),
+                        ),
+                        child: const VerticalDivider(width: 8, thickness: 1),
+                      ),
+                    ),
+                    SizedBox(
+                      width: width.clamp(270, available - 540),
+                      child: panel == 'info' ? right() : toolTabs(),
+                    ),
+                  ],
                 ],
-              ],
-            ),
-            if (panel != null && overlay) Positioned.fill(child: right()),
-          ],
+              ),
+              if (panel != null && overlay)
+                Positioned.fill(child: panel == 'info' ? right() : toolTabs()),
+            ],
+          ),
         ),
       ),
     );

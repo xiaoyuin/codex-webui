@@ -1,9 +1,81 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_math_fork/flutter_math.dart' show Math, MathStyle;
+import 'package:highlight/highlight.dart' as hl;
 import 'package:markdown/markdown.dart' as md;
+import 'package:url_launcher/url_launcher.dart';
 import 'bridge.dart';
 import 'session.dart';
+
+part 'transcript/agents.dart';
+part 'transcript/links.dart';
+part 'transcript/images.dart';
+part 'transcript/markdown.dart';
+part 'transcript/activity.dart';
+
+String _error(dynamic e) =>
+    '${e is Map ? e['message'] ?? '未知错误' : e ?? '未知错误'}';
+String _messageText(Obj item) {
+  final content = item['text'] ?? item['content'];
+  final raw = content is String
+      ? content
+      : content is List
+      ? content
+            .map((p) => p is Map ? p['text'] ?? p['content'] ?? p['value'] : p)
+            .whereType<String>()
+            .join()
+      : '';
+  if (!raw.contains('<')) return raw;
+  return raw.replaceAll(
+    RegExp(
+      r'\n*<oai-mem-citation>[\s\S]*?(?:</oai-mem-citation>|$)\s*',
+      caseSensitive: false,
+    ),
+    '',
+  );
+}
+
+// Merge repeated snapshots at their first stream position. Keep worker events
+// separate: later wait calls often omit the original spawn prompt.
+List<Obj> _turnItems(Obj turn) {
+  final items = <Obj>[];
+  final byId = <Object, int>{};
+  final replies = <(bool, String), bool>{};
+  for (final i in rows(turn['items'])) {
+    final id = i['id'] ?? i['callId'] ?? i['requestId'];
+    if (id == null || _agentEvent(i)) {
+      items.add(i);
+      continue;
+    }
+    final pos = byId[id];
+    if (pos != null) {
+      final old = items[pos];
+      items[pos] = {
+        ...old,
+        ...i,
+        if (i['type'] == 'reasoning')
+          for (final field in ['summary', 'content'])
+            if (_string(i[field]).trim().isEmpty) field: old[field],
+      };
+      continue;
+    }
+    if (i['type'] == 'agentMessage' && id is String) {
+      final app = id.startsWith('item-') || id.startsWith('item_');
+      if (app || id.startsWith('msg_') || id.startsWith('host-message-')) {
+        final text = _messageText(i);
+        if (text.isNotEmpty) {
+          final key = (i['phase'] == 'commentary', text);
+          if (replies[key] == !app) continue;
+          replies[key] = app;
+        }
+      }
+    }
+    byId[id] = items.length;
+    items.add(i);
+  }
+  return items;
+}
 
 class Transcript extends StatelessWidget {
   const Transcript({
@@ -13,7 +85,15 @@ class Transcript extends StatelessWidget {
     required this.turns,
     this.scroll,
     this.earlier,
+    this.onAgent,
+    this.onFile,
+    this.agents = const [],
+    this.onQuote,
   });
+  final void Function(String id)? onAgent;
+  final void Function(String path)? onFile;
+  final List<Obj> agents;
+  final void Function(String text)? onQuote;
   final Channel api;
   final Obj thread;
   final List<Obj> turns;
@@ -22,75 +102,16 @@ class Transcript extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    Widget photo(String path) => _Photo(
-      key: ValueKey((thread['id'], path)),
-      api: api,
-      thread: thread,
-      path: path,
-    );
-    Widget text(String value) {
-      if (!value.contains(RegExp(r'[`*_\[\n#>]'))) return Text(value);
-      final doc = md.Document(
-        extensionSet: md.ExtensionSet.gitHubFlavored,
-        encodeHtml: false,
-      );
-      InlineSpan span(md.Node n) {
-        if (n is! md.Element) return TextSpan(text: n.textContent);
-        final tag = n.tag;
-        final src = n.attributes['src'];
-        if (tag == 'img' && src != null) return WidgetSpan(child: photo(src));
-        return TextSpan(
-          style: TextStyle(
-            fontWeight: ['strong', 'h1', 'h2', 'h3', 'th'].contains(tag)
-                ? FontWeight.w600
-                : null,
-            fontSize: tag == 'h1'
-                ? 21
-                : tag == 'h2'
-                ? 18
-                : null,
-            fontStyle: tag == 'em' ? FontStyle.italic : null,
-            fontFamily: tag == 'code' ? 'monospace' : null,
-            backgroundColor: tag == 'code' ? colors.surfaceContainer : null,
-            color: tag == 'a' ? colors.primary : null,
-          ),
-          children: [
-            if (tag == 'li') const TextSpan(text: '•  '),
-            for (final child in n.children ?? <md.Node>[]) span(child),
-            if (['br', 'li', 'tr'].contains(tag)) const TextSpan(text: '\n'),
-            if (['td', 'th'].contains(tag)) const TextSpan(text: '   '),
-          ],
-        );
+    Widget text(String value, Obj item) {
+      if (!value.contains(
+        RegExp(r'[`*_\[\n#>~$\\:<]|^\s*(?:[-+]|\d+[.)])\s|www\.'),
+      )) {
+        return Text(value);
       }
-
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (final n in doc.parseLines(value.split('\n')))
-            Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: n is md.Element && n.tag == 'pre'
-                  ? Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: colors.surfaceContainerLow,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Text(
-                          n.textContent.trimRight(),
-                          style: const TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 13,
-                          ),
-                        ),
-                      ),
-                    )
-                  : Text.rich(span(n)),
-            ),
-        ],
+      return _Markdown(
+        value,
+        (path, alt) => _picture(this, item, path, alt),
+        onFile,
       );
     }
 
@@ -110,20 +131,50 @@ class Transcript extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 for (final c in rows(i['content']))
-                  if (c['type'] == 'text')
-                    Text(c['text'] ?? '')
-                  else if (c['type'] == 'localImage' || c['type'] == 'image')
-                    photo(c['path'] ?? c['url'] ?? ''),
+                  if (c['type'] == 'text') Text(c['text'] ?? ''),
+                ..._gallery(this, i),
               ],
             ),
           ),
         );
       }
       if (type == 'agentMessage') {
+        final value = _messageText(i);
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 10),
-          child: text(i['text'] ?? ''),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (value.isNotEmpty) text(value, i),
+              ..._gallery(this, i, exclude: value),
+              if (value.isNotEmpty && i['phase'] != 'commentary')
+                Row(
+                  children: [
+                    IconButton(
+                      tooltip: '复制消息',
+                      icon: const Icon(Icons.copy_outlined, size: 16),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () =>
+                          Clipboard.setData(ClipboardData(text: value)),
+                    ),
+                    if (onQuote != null)
+                      IconButton(
+                        tooltip: '引用',
+                        icon: const Icon(Icons.format_quote, size: 18),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => onQuote!(value),
+                      ),
+                  ],
+                ),
+            ],
+          ),
         );
+      }
+      if (type == 'imageGeneration') {
+        final images = _gallery(this, i);
+        return images.isEmpty
+            ? Text(status(i) == 'failed' ? '图片生成失败' : '正在生成图片…')
+            : Wrap(spacing: 8, runSpacing: 8, children: images);
       }
       if (type == 'contextCompaction') {
         return const Center(
@@ -136,52 +187,78 @@ class Transcript extends StatelessWidget {
           ),
         );
       }
-      if (type == 'imageView') return photo(i['path'] ?? '');
-      if (type == 'collabAgentToolCall') return const SizedBox.shrink();
-      final label = const {
-        'commandExecution': '终端',
-        'fileChange': '文件修改',
-        'mcpToolCall': '工具',
-        'webSearch': '搜索',
-        'plan': '计划',
-        'reasoning': '思考',
-      }[type];
-      if (label == null) return const SizedBox.shrink();
-      final value =
-          i['command'] ??
-          i['tool'] ??
-          i['query'] ??
-          i['text'] ??
-          (i['summary'] as List?)?.join('\n') ??
-          '';
-      final details =
-          i['aggregatedOutput'] ?? i['changes'] ?? i['error'] ?? value;
-      if ('$details'.isEmpty && '$value'.isEmpty) {
-        return const SizedBox.shrink();
-      }
-      return ExpansionTile(
-        tilePadding: EdgeInsets.zero,
-        dense: true,
-        shape: const Border(),
-        title: Text(
-          '$label  $value',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
-        ),
-        children: [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              '$details',
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-            ),
-          ),
-        ],
-      );
+      return const SizedBox.shrink();
     }
 
-    return SelectionArea(
+    List<Widget> timeline(Obj t, int index) {
+      final key = (thread['id'], t['id'] ?? index);
+      final items = _turnItems(t);
+      final workers = _workers(items, thread['id']);
+      final stream = <Widget>[], answers = <Widget>[];
+      var batch = <_Activity>[], hasActivity = false, shownAgents = false;
+      void flush() {
+        if (batch.isEmpty) return;
+        stream.add(
+          _Activities(
+            key: PageStorageKey((key, batch.first.id)),
+            events: batch,
+            chat: this,
+            markdown: text,
+          ),
+        );
+        hasActivity = true;
+        batch = <_Activity>[];
+      }
+
+      for (final (n, i) in items.indexed) {
+        if (_agentEvent(i)) {
+          if (!shownAgents && workers.isNotEmpty) {
+            flush();
+            stream.add(
+              _AgentGroup(
+                key: PageStorageKey((key, 'workers')),
+                workers: workers,
+                chat: this,
+              ),
+            );
+            shownAgents = true;
+          }
+        } else if (_icons.containsKey(i['type'])) {
+          final e = _Activity(i, n);
+          if (e.type == 'reasoning' && !e.active && _reasoning(i).isEmpty) {
+            continue;
+          }
+          if (e.single) flush();
+          batch.add(e);
+          if (e.single) flush();
+        } else if (i['type'] == 'agentMessage' && i['phase'] != 'commentary') {
+          answers.add(item(i));
+        } else {
+          flush();
+          stream.add(item(i));
+        }
+      }
+      flush();
+      if (hasActivity && answers.isNotEmpty) {
+        stream.add(
+          Row(
+            children: [
+              Text(
+                _worked(t),
+                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(child: Divider()),
+            ],
+          ),
+        );
+      }
+      return [...stream, ...answers];
+    }
+
+    return _Selection(
+      key: ValueKey(thread['id']),
+      onQuote: onQuote,
       child: ListView.builder(
         controller: scroll,
         reverse: true,
@@ -199,16 +276,17 @@ class Transcript extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final i in rows(t['items'])) item(i),
-                if (t['status'] == 'failed')
+                ...timeline(t, index),
+                if (status(t) == 'failed' ||
+                    reason != null && status(t) != 'inProgress')
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 12),
                     child: Text(
-                      '本轮失败：${reason is Map ? reason['message'] ?? '未知错误' : reason ?? '未知错误'}',
+                      '本轮失败：${_error(reason)}',
                       style: TextStyle(color: colors.error),
                     ),
                   ),
-                if (t['status'] == 'interrupted')
+                if (status(t) == 'interrupted')
                   const Text(
                     '已停止',
                     style: TextStyle(color: Colors.grey, fontSize: 12),
@@ -222,72 +300,115 @@ class Transcript extends StatelessWidget {
   }
 }
 
-class _Photo extends StatefulWidget {
-  const _Photo({
-    super.key,
-    required this.api,
-    required this.thread,
-    required this.path,
-  });
-  final Channel api;
-  final Obj thread;
-  final String path;
+class _Selection extends StatefulWidget {
+  const _Selection({super.key, required this.onQuote, required this.child});
+  final ValueChanged<String>? onQuote;
+  final Widget child;
   @override
-  State<_Photo> createState() => _PhotoState();
+  State<_Selection> createState() => _SelectionState();
 }
 
-class _PhotoState extends State<_Photo> {
-  late final Future<Uint8List> bytes = load();
-  Future<Uint8List> load() async {
-    final path = widget.path;
-    if (RegExp(r'^data:image/(png|jpeg|webp|gif);base64,').hasMatch(path) &&
-        path.length < 35000000) {
-      return base64Decode(path.split(',').last);
-    }
-    if (path.isEmpty || path.contains('://') || widget.api is! Bridge) {
-      throw const FormatException('图片不可用');
-    }
-    return (widget.api as Bridge).image(
-      widget.thread['id'],
-      widget.thread['cwd'] ?? '',
-      path,
-    );
+class _SelectionState extends State<_Selection> {
+  String selected = '';
+  @override
+  Widget build(BuildContext context) => SelectionArea(
+    onSelectionChanged: (content) => selected = content?.plainText ?? '',
+    contextMenuBuilder: (context, region) =>
+        AdaptiveTextSelectionToolbar.buttonItems(
+          anchors: region.contextMenuAnchors,
+          buttonItems: [
+            if (widget.onQuote != null && selected.trim().isNotEmpty)
+              ContextMenuButtonItem(
+                label: '引用所选内容',
+                onPressed: () {
+                  final value = selected;
+                  region.clearSelection();
+                  widget.onQuote?.call(value);
+                },
+              ),
+            ...region.contextMenuButtonItems,
+          ],
+        ),
+    child: widget.child,
+  );
+}
+
+// Build large outputs only on demand. PageStorage keeps user choices while
+// ListView recycles offscreen turns. Defaults can change as streaming finishes.
+class _Fold extends StatefulWidget {
+  const _Fold({
+    required super.key,
+    required this.label,
+    required this.icon,
+    required this.body,
+    this.open = false,
+    this.color,
+  });
+  final String label;
+  final IconData icon;
+  final Widget Function() body;
+  final bool open;
+  final Color? color;
+  @override
+  State<_Fold> createState() => _FoldState();
+}
+
+class _FoldState extends State<_Fold> {
+  bool? choice;
+  Object get identifier => widget.key!;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    choice ??=
+        PageStorage.maybeOf(context)?.readState(context, identifier: identifier)
+            as bool?;
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<Uint8List>(
-    future: bytes,
-    builder: (_, s) {
-      if (!s.hasData) return Text(s.hasError ? '图片不可用' : '加载图片…');
-      final pic = Image.memory(
-        s.data!,
-        fit: BoxFit.contain,
-        errorBuilder: (_, _, _) => const Text('图片不可用'),
-      );
-      return GestureDetector(
-        onTap: () => showDialog<void>(
-          context: context,
-          builder: (c) => Dialog.fullscreen(
-            child: SafeArea(
-              child: Stack(
+  Widget build(BuildContext context) {
+    final open = choice ?? widget.open;
+    final color =
+        widget.color ?? Theme.of(context).colorScheme.onSurfaceVariant;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          button: true,
+          expanded: open,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () {
+              setState(() => choice = !open);
+              PageStorage.maybeOf(
+                context,
+              )?.writeState(context, choice, identifier: identifier);
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
                 children: [
-                  Positioned.fill(
-                    child: InteractiveViewer(maxScale: 5, child: pic),
+                  Icon(widget.icon, color: color, size: 17),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      widget.label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 13, color: color),
+                    ),
                   ),
-                  Align(
-                    alignment: Alignment.topRight,
-                    child: CloseButton(onPressed: () => Navigator.pop(c)),
+                  Icon(
+                    open ? Icons.expand_less : Icons.expand_more,
+                    size: 18,
+                    color: color,
                   ),
                 ],
               ),
             ),
           ),
         ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 300),
-          child: pic,
-        ),
-      );
-    },
-  );
+        if (open) widget.body(),
+      ],
+    );
+  }
 }

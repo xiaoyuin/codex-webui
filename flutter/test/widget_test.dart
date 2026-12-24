@@ -5,6 +5,7 @@ import 'package:codex_webui/main.dart';
 import 'package:codex_webui/session.dart';
 import 'package:codex_webui/workspace.dart';
 import 'scenario.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   testWidgets(
@@ -85,7 +86,9 @@ void main() {
   }
 
   testWidgets('remote plaintext is rejected before login', (t) async {
+    SharedPreferences.setMockInitialValues({});
     await t.pumpWidget(const MyApp());
+    await t.pumpAndSettle();
     expect(find.text('连接 Codex'), findsOneWidget);
     await t.enterText(find.byType(TextField).first, 'http://example.org');
     await t.tap(find.text('连接'));
