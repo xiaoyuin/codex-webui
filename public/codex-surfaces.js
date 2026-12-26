@@ -1,3 +1,5 @@
+import { uploadName } from './attachments.js';
+
 export const CODEX_MOTION = Object.freeze({
   shimmer: Object.freeze({ durationMs: 2000, steps: 48, from: "-100%", to: "250%" }),
   approvalEnter: null,
@@ -221,7 +223,7 @@ export function summarizeActivity(item) {
     const count = paths.length;
     return {
       label: active ? "Viewing images" : failed ? "Image view failed" : count === 1 ? "Viewed image" : "Viewed images",
-      detail: count === 1 ? paths[0] : count ? `${count} images` : "",
+      detail: count === 1 ? uploadName(paths[0]) || paths[0] : count ? `${count} images` : "",
       category: "image",
       animation: "local-context",
       active,

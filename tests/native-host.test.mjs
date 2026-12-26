@@ -44,6 +44,30 @@ test('empty workspaces load; archived and standalone chats remain readable witho
   }
 });
 
+test('thread/list shortens file previews only after removing upload paths', async () => {
+  const name = `report "draft" ${'a'.repeat(190)}.pdf`;
+  const marker = `Attached file: ${JSON.stringify(`/fixture/tmp/attachment-abc123/${name}`)}`;
+  const prose = `Example: ${marker}`;
+  const { api, dispose } = fixture(async (method) => {
+    if (method === 'thread/read') return { thread: { id: 'a', turns: [{ text: marker }] } };
+    const previews = [marker, prose, `Review\n${marker}`, marker.slice(0, 180)];
+    return { data: previews.map((preview) => ({ preview })) };
+  });
+  try {
+    const { data } = await api.dispatch('thread/list', {});
+    expect(data.map((row) => row.preview)).toEqual([
+      `📎 ${name}`.slice(0, 180),
+      prose.slice(0, 180),
+      `Review\n📎 ${name}`.slice(0, 180),
+      expect.stringMatching(/^📎 report "draft" a+…$/),
+    ]);
+    const { thread } = await api.dispatch('thread/read', { threadId: 'a' });
+    expect(thread.turns[0].text).toBe(marker);
+  } finally {
+    dispose();
+  }
+});
+
 test('agent directory filters siblings and summary reads do not resume or return full items', async () => {
   const { api, dispose } = fixture(async (method, params) => {
     if (method === 'thread/list') {

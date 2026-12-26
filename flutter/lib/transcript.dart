@@ -7,6 +7,7 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:url_launcher/url_launcher.dart';
 import 'bridge.dart';
 import 'session.dart';
+import 'upload_reference.dart';
 
 part 'transcript/agents.dart';
 part 'transcript/links.dart';
@@ -130,9 +131,10 @@ class Transcript extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final c in rows(i['content']))
-                  if (c['type'] == 'text') Text(c['text'] ?? ''),
                 ..._gallery(this, i),
+                for (final c in rows(i['content']))
+                  if (c['type'] == 'text' && c['text'] is String)
+                    ..._userText(c['text']),
               ],
             ),
           ),

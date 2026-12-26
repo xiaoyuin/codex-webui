@@ -44,6 +44,56 @@ class _ImageApi extends Scenario implements Bridge {
 }
 
 void main() {
+  testWidgets('uploaded file and image references are not chat prose', (
+    t,
+  ) async {
+    final api = _ImageApi();
+    await t.pumpWidget(
+      chat([
+        {
+          'id': 't',
+          'items': [
+            {
+              'type': 'userMessage',
+              'content': [
+                {
+                  'type': 'text',
+                  'text':
+                      'Read this\nAttached file: "/work/tmp/attachment-xyz/photo.png"\nAttached file: "/work/tmp/attachment-987/report.pdf"',
+                },
+                {
+                  'type': 'localImage',
+                  'path': '/work/tmp/attachment-abc/second.jpg',
+                },
+              ],
+            },
+            {
+              'type': 'userMessage',
+              'content': [
+                {
+                  'type': 'text',
+                  'text': 'Attached file: "/ordinary/manual.txt"',
+                },
+              ],
+            },
+          ],
+        },
+      ], api: api),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('/tmp/attachment-'), findsNothing);
+    expect(find.text('Read this'), findsOneWidget);
+    expect(find.text('report.pdf'), findsOneWidget);
+    expect(find.text('Attached file: "/ordinary/manual.txt"'), findsOneWidget);
+    expect(
+      api.images.map((x) => x.$3),
+      containsAll([
+        '/work/tmp/attachment-xyz/photo.png',
+        '/work/tmp/attachment-abc/second.jpg',
+      ]),
+    );
+    await api.bus.close();
+  });
   testWidgets('selection menu quotes just the selected text', (tester) async {
     final quotes = <String>[];
     await tester.pumpWidget(

@@ -90,6 +90,7 @@ class _LoginState extends State<Login> {
   );
   final password = TextEditingController(), confirm = TextEditingController();
   final _drafts = <String, Map<String, String>>{};
+  final _attachmentDrafts = <String, AttachmentDrafts>{};
   Connections? _book;
   Bridge? _opening;
   Session? _active;
@@ -214,6 +215,7 @@ class _LoginState extends State<Login> {
 
   Future<void> forget(Uri url, AppLogin access) async {
     _drafts.remove(url.origin);
+    _attachmentDrafts.remove(url.origin);
     await _book?.remove(url);
     await access.clearAccess();
   }
@@ -343,6 +345,10 @@ class _LoginState extends State<Login> {
             forget: () => forget(url, access),
             onRetryLogin: access.allowPrompt,
             accountDrafts: _drafts.putIfAbsent(url.origin, () => {}),
+            attachmentDrafts: _attachmentDrafts.putIfAbsent(
+              url.origin,
+              AttachmentDrafts.new,
+            ),
             onSwitch: () async {
               await book?.pause();
             },

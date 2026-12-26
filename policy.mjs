@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { relative, isAbsolute } from 'node:path';
 import { buildApprovalModel } from './public/codex-surfaces.js';
+import { uploadedImageSize } from './uploaded-images.mjs';
 const id = (value) => {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) throw Error('Invalid identifier');
   return value;
@@ -10,16 +11,29 @@ const model = (value) => {
   if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,99}$/i.test(value)) throw Error('Unknown model');
   return value;
 };
-function textOnly(items) {
-  if (
-    !Array.isArray(items) ||
-    items.length !== 1 ||
-    items[0]?.type !== 'text' ||
-    typeof items[0].text !== 'string' ||
-    items[0].text.length > 24000
-  )
-    throw Error('Expected a single text input (maximum 24000 characters)');
-  return [{ type: 'text', text: items[0].text }];
+function turnInput(items) {
+  if (!Array.isArray(items) || !items.length) throw Error('Expected text or uploaded images');
+  let hasText = false;
+  let imageCount = 0;
+  let imageBytes = 0;
+  const input = [];
+  for (const part of items) {
+    if (part?.type === 'text') {
+      if (hasText || typeof part.text !== 'string' || part.text.length > 24000)
+        throw Error('Expected a single text input (maximum 24000 characters)');
+      hasText = true;
+      input.push({ type: 'text', text: part.text });
+    } else if (part?.type === 'localImage') {
+      if (Object.keys(part).some((key) => key !== 'type' && key !== 'path'))
+        throw Error('Unsupported image field');
+      if (++imageCount > 8) throw Error('Expected at most 8 uploaded images');
+      const { path } = part;
+      imageBytes += uploadedImageSize(path);
+      if (imageBytes > 25 * 1024 * 1024) throw Error('Uploaded images exceed 25 MiB');
+      input.push({ type: 'localImage', path });
+    } else throw Error('Unsupported turn input');
+  }
+  return input;
 }
 export function rootMode(path, home, roots) {
   const sub = relative(home, path);
@@ -93,12 +107,12 @@ export function policy(method, p, cwd) {
     case 'turn/interrupt':
       return { threadId: id(p.threadId), turnId: id(p.turnId) };
     case 'turn/steer':
-      return { threadId: id(p.threadId), expectedTurnId: id(p.expectedTurnId), input: textOnly(p.input) };
+      return { threadId: id(p.threadId), expectedTurnId: id(p.expectedTurnId), input: turnInput(p.input) };
     case 'turn/start':
       return {
         threadId: id(p.threadId),
         cwd,
-        input: textOnly(p.input),
+        input: turnInput(p.input),
         model: model(p.model),
         effort: p.effort ? id(p.effort) : undefined,
         approvalPolicy: 'on-request',

@@ -10,6 +10,10 @@ This directory contains a native Flutter client for the HTTP and WebSocket serve
 4. On return to the exact origin and `/api/auth/status`, the client obtains its own application authorization through the platform web cookie store, then verifies application login separately. The native client uses the original origin for JSON, attachments, images, events, `/ws` and `/terminal`. The preview browser is not the sign-in UI. An expired Access session reopens the interactive flow; a valid browser session may finish without another prompt. This is **not** a Managed OAuth refresh-token grant. Identity providers that forbid embedded login may not work. Never weaken an Access policy as a workaround.
 5. Device session storage uses the OS secure store where available. The last origin and UI preferences use platform preferences. Disconnect is separate from signing the host out of Codex. If a network failure leaves a write unconfirmed, inspect the conversation before resending. The app does not replay writes on reconnect.
 
+## Composer attachments
+
+Use **+** to choose photos or files, or take a photo on mobile. Preview or remove an item above the editable text before sending. Each draft accepts up to 8 items totaling 25 MiB. JPEG, PNG, GIF and WebP uploads are sent as native `localImage` input, including image-only messages. Other files use the host’s existing file-reference convention. Update the server together with the clients: a text-only server cannot send native images. A failed send keeps the draft; if the outcome is uncertain, check the thread before retrying.
+
 ## Saved connections
 
 On launch, the app tries the last successful WebUI origin and restores its selected thread. Select **Switch account** beside Settings or in the Settings toolbar to change connections without logging the server out. Use **Add account** for a new origin. The list is sorted by last successful use. Cancel while connecting to stop automatic entry and select another connection. Removing or disconnecting an account removes its local sign-in data; it does not delete remote threads.

@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:image_picker/image_picker.dart' show ImagePicker, ImageSource;
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
@@ -18,6 +21,8 @@ import 'preferences.dart';
 import 'session.dart';
 import 'transcript.dart';
 
+part 'composer_attachments.dart';
+
 class Workspace extends StatefulWidget {
   const Workspace({
     super.key,
@@ -27,10 +32,12 @@ class Workspace extends StatefulWidget {
     this.onSwitch,
     this.onRetryLogin,
     this.accountDrafts,
+    this.attachmentDrafts,
   });
   final Future<void> Function()? onSwitch;
   final VoidCallback? onRetryLogin;
   final Map<String, String>? accountDrafts;
+  final AttachmentDrafts? attachmentDrafts;
   final Preferences? prefs;
   final Future<void> Function()? forget;
   final Session session;
@@ -45,9 +52,21 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   final scaffold = GlobalKey<ScaffoldState>();
   final input = TextEditingController(), scroll = ScrollController();
   late final drafts = widget.accountDrafts ?? <String, String>{};
+  final _draftSelections = <String, TextSelection>{};
+  late final _attachments =
+      (widget.attachmentDrafts ?? AttachmentDrafts())._byThread;
+  List<_Attachment> get attachments => _attachments[draftKey] ?? const [];
   final folded = <String>{};
   final focus = FocusNode();
-  bool left = true, search = false, uploading = false;
+  bool left = true, search = false, uploading = false, picking = false;
+  bool get _busy => uploading || picking || s.sending;
+  bool get _composerLocked =>
+      _busy ||
+      s.loading ||
+      s.offline ||
+      s.compacting ||
+      s.archived ||
+      s.turn != null && !s.ownsTurn;
   String query = '';
   String? panel;
   double width = 400;
@@ -180,6 +199,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       return;
     }
     if (item['id'] == 'compact') {
+      if (_rejectAttachedCompact()) return;
       final draft = input.text;
       final id = s.id;
       try {
@@ -364,14 +384,18 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         s.restoreId = null;
         final t = s.threads.where((t) => t['id'] == id).firstOrNull;
         if (t != null && !s.deleting(id)) {
-          input.text = drafts[id] ?? '';
-          await s.guard(() => s.open(t));
+          await _openDraft(t);
+          return;
         }
-      } else if (id == null && s.id == null && input.text.isEmpty) {
-        input.text = drafts['@new'] ?? '';
       }
     } catch (_) {
       /* Local UI preferences must not prevent connecting. */
+    }
+    if (mounted &&
+        navigation == _navigation &&
+        s.id == null &&
+        input.text.isEmpty) {
+      _loadDraft('@new');
     }
   }
 
@@ -429,6 +453,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         show(null);
       }
       drafts.remove(row['id']);
+      _draftSelections.remove(row['id']);
+      _attachments.remove(row['id']);
       _mentions.remove(row['id']);
       navigateSearch(query);
     });
@@ -626,41 +652,68 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     }
   }
 
+  void _saveDraft(String key) {
+    drafts[key] = input.text;
+    _draftSelections[key] = input.selection;
+  }
+
+  void _loadDraft(String key) {
+    dismissMenu();
+    input.value = TextEditingValue(
+      text: drafts[key] ?? '',
+      selection:
+          _draftSelections.remove(key) ??
+          const TextSelection.collapsed(offset: -1),
+    );
+  }
+
+  Future<void> _openDraft(Obj row) async {
+    final navigation = _navigation;
+    final key = row['id'] as String;
+    _loadDraft(key);
+    await s.guard(() => s.open(row));
+    if (!mounted || navigation != _navigation || s.id != null) return;
+    // A failed open resets Session to new chat. Edits made while loading
+    // still belong to the requested thread, not the now-active attachments.
+    _saveDraft(key);
+    _loadDraft('@new');
+  }
+
   void choose(Obj? row) {
-    if (s.sending || uploading || s.deleting(row?['id'])) return;
+    if (_busy || s.deleting(row?['id'])) return;
     s.restoreId = null;
     _navigation++;
     terminalMounted = false;
     scaffold.currentState?.closeDrawer();
     show(null);
-    drafts[draftKey] = input.text;
-    if (row == null) {
-      _prefs?.remove('thread:$_scope');
-    } else {
-      _prefs?.setString('thread:$_scope', row['id']);
-    }
-    input.text = drafts[row?['id'] ?? '@new'] ?? '';
+    _saveDraft(draftKey);
     if (scroll.hasClients) scroll.jumpTo(0);
     if (row == null) {
+      _prefs?.remove('thread:$_scope');
+      _loadDraft('@new');
       s.fresh();
     } else {
-      unawaited(s.guard(() => s.open(row)));
+      _prefs?.setString('thread:$_scope', row['id']);
+      unawaited(_openDraft(row));
     }
+  }
+
+  bool _rejectAttachedCompact() {
+    if (attachments.isEmpty) return false;
+    notice(
+      localized(
+        '压缩会话前请移除附件。',
+        'Remove attachments before compacting the chat.',
+      ),
+    );
+    return true;
   }
 
   Future<void> send() async {
     final text = input.text, key = draftKey;
     final target = s.id;
-    if (s.offline ||
-        s.archived ||
-        s.turn != null && !s.ownsTurn ||
-        s.loading ||
-        s.sending ||
-        s.compacting ||
-        uploading ||
-        text.trim().isEmpty) {
-      return;
-    }
+    if (_composerLocked || text.trim().isEmpty && attachments.isEmpty) return;
+    if (text.trim() == '/compact' && _rejectAttachedCompact()) return;
     try {
       if (_match?.slash == true &&
           catalog.containsKey(_match!.query) &&
@@ -671,12 +724,35 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         return;
       }
       dismissMenu();
-      await s.send(text);
+      final images = <String>[], files = <String>[];
+      if (attachments.isNotEmpty) {
+        final turn = s.turn, project = s.project, access = s.access;
+        setState(() {
+          s.error = null;
+          uploading = true;
+        });
+        for (final item in attachments) {
+          final path = await (s.api as Bridge).upload(item.name, item.bytes);
+          (item.isImage ? images : files).add(path);
+          if (!mounted || s.id != target) return;
+          if (s.turn != turn || s.access != access || s.project != project) {
+            throw FormatException(
+              localized(
+                '会话状态已变化，请确认后重新发送。',
+                'The chat changed. Review your draft and send again.',
+              ),
+            );
+          }
+        }
+        setState(() => uploading = false);
+      }
+      await s.send(text, images: images, files: files);
       if (s.id != null) _prefs?.setString('thread:$_scope', s.id!);
       if (!mounted) return;
       if (s.id != target && (target != null || text.trim() == '/compact')) {
         return;
       }
+      _attachments.remove(key);
       if (input.text == text) {
         input.clear();
         drafts.remove(key);
@@ -684,43 +760,45 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       }
       if (scroll.hasClients) scroll.jumpTo(0);
     } catch (e) {
-      s.error = displayError(e);
-      s.emit();
-    }
-  }
-
-  Future<void> attach([List<XFile>? dropped]) async {
-    if (s.api is! Bridge ||
-        uploading ||
-        s.sending ||
-        s.loading ||
-        s.offline ||
-        s.archived) {
-      return;
-    }
-    setState(() => uploading = true);
-    try {
-      final files = dropped ?? await openFiles();
-      final key = draftKey;
-      for (final file in files) {
-        if (!mounted || key != draftKey) return;
-        if (await file.length() > 25 * 1024 * 1024) {
-          throw FormatException(tr('文件超过 25 MiB'));
-        }
-        final path = await (s.api as Bridge).upload(
-          file.name,
-          await file.readAsBytes(),
-        );
-        if (mounted && key == draftKey) {
-          input.text +=
-              '${input.text.isEmpty ? '' : '\n'}Attached file: ${jsonEncode(path)}';
-        }
+      if (!mounted) return;
+      // thread/start can succeed even when the following turn/start fails.
+      // Keep the unsent draft with the newly assigned thread, not @new.
+      if (target == null && s.id != null) {
+        final pending = _attachments.remove(key);
+        if (pending != null) _attachments[draftKey] = pending;
+        drafts.remove(key);
+        drafts[draftKey] = input.text;
+        _prefs?.setString('thread:$_scope', s.id!);
       }
-    } catch (e) {
       s.error = displayError(e);
       s.emit();
     } finally {
-      if (mounted) setState(() => uploading = false);
+      if (mounted && uploading) setState(() => uploading = false);
+    }
+  }
+
+  Future<void> attach({
+    _Source source = _Source.files,
+    List<XFile>? dropped,
+  }) async {
+    if (s.api is! Bridge || _composerLocked) return;
+    setState(() => picking = true);
+    try {
+      final key = draftKey;
+      final added = await _readAttachments(source, dropped);
+      if (!mounted || key != draftKey || added.isEmpty) return;
+      setState(() => _attachments[key] = [...attachments, ...added]);
+    } catch (e) {
+      if (!mounted) return;
+      s.error = e is FormatException
+          ? e.message
+          : localized(
+              '无法读取附件，请检查权限后重试。',
+              'Could not read attachments. Check permissions and try again.',
+            );
+      s.emit();
+    } finally {
+      if (mounted) setState(() => picking = false);
     }
   }
 
@@ -984,7 +1062,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   Future<void> switchAccount() async {
-    if (s.sending || uploading) {
+    if (_busy) {
       notice(
         widget.prefs?.language == 'en'
             ? 'Wait for the current send or upload.'
@@ -1359,7 +1437,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     );
   }
 
-  Widget composer(bool mobile) {
+  Widget composer(bool mobile, double availableHeight) {
+    final compact = availableHeight < 205 && attachments.isNotEmpty;
     final info =
         s.models.where((m) => m['model'] == s.model).firstOrNull ??
         (s.model == null
@@ -1367,20 +1446,17 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
             : null);
     final name = info?['displayName'] ?? s.model ?? tr('默认模型');
     final level = s.effort ?? info?['defaultReasoningEffort'];
-    final locked =
-        s.sending ||
-        s.loading ||
-        s.offline ||
-        uploading ||
-        s.compacting ||
-        s.archived ||
-        s.turn != null && !s.ownsTurn;
+    final locked = _composerLocked;
     return Padding(
       padding: EdgeInsets.fromLTRB(
         mobile ? 8 : 20,
         6,
         mobile ? 8 : 20,
-        mobile ? 9 : 18,
+        compact
+            ? 2
+            : mobile
+            ? 9
+            : 18,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1425,7 +1501,12 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               ],
             ),
           Container(
-            padding: const EdgeInsets.fromLTRB(8, 5, 8, 6),
+            padding: EdgeInsets.fromLTRB(
+              8,
+              compact ? 0 : 5,
+              8,
+              compact ? 0 : 6,
+            ),
             decoration: BoxDecoration(
               color: colors.surface,
               border: Border.all(
@@ -1443,6 +1524,18 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (attachments.isNotEmpty)
+                  attachmentStrip(
+                    compact,
+                    _busy || s.archived
+                        ? null
+                        : (item) => setState(() {
+                            attachments.remove(item);
+                            if (attachments.isEmpty) {
+                              _attachments.remove(draftKey);
+                            }
+                          }),
+                  ),
                 Focus(
                   onKeyEvent: (_, e) {
                     if (e is! KeyDownEvent ||
@@ -1468,16 +1561,20 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                     controller: input,
                     focusNode: focus,
                     minLines: 1,
-                    maxLines:
-                        MediaQuery.sizeOf(context).height -
-                                MediaQuery.viewInsetsOf(context).bottom <
-                            440
+                    maxLines: compact
+                        ? 1
+                        : MediaQuery.sizeOf(context).height -
+                                  MediaQuery.viewInsetsOf(context).bottom <
+                              440
                         ? 2
                         : 5,
                     style: const TextStyle(fontSize: 16),
                     decoration: InputDecoration(
                       isDense: true,
-                      contentPadding: const EdgeInsets.all(10),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: compact ? 2 : 10,
+                      ),
                       border: InputBorder.none,
                       hintText: s.archived
                           ? tr('归档对话仅供查看')
@@ -1495,10 +1592,12 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                 ),
                 Row(
                   children: [
-                    icon(
-                      Icons.add_circle_outline,
-                      tr('添加附件'),
-                      locked ? null : () => attach(),
+                    Builder(
+                      builder: (anchor) => icon(
+                        Icons.add_circle_outline,
+                        tr('添加附件'),
+                        locked ? null : () => attachmentMenu(anchor),
+                      ),
                     ),
                     icon(
                       s.access == 'full-access'
@@ -1557,12 +1656,14 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                     ValueListenableBuilder(
                       valueListenable: input,
                       builder: (_, value, _) {
+                        final hasContent =
+                            value.text.trim().isNotEmpty ||
+                            attachments.isNotEmpty;
                         final stop =
-                            s.turn != null &&
-                            (value.text.trim().isEmpty || s.compacting);
+                            s.turn != null && (!hasContent || s.compacting);
                         final enabled = stop
                             ? !s.offline && (s.ownsTurn || s.compacting)
-                            : !locked && value.text.trim().isNotEmpty;
+                            : !locked && hasContent;
                         return SizedBox.square(
                           dimension: 36,
                           child: IconButton.filled(
@@ -2150,7 +2251,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                           ),
                           child: SingleChildScrollView(
                             reverse: true,
-                            child: composer(mobile),
+                            child: composer(mobile, b.maxHeight),
                           ),
                         ),
                       ),
@@ -2179,8 +2280,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     });
     return DropTarget(
       onDragDone: (d) {
-        if (panel == null && !uploading && !s.sending && !s.loading) {
-          unawaited(attach(d.files));
+        if (panel == null && ModalRoute.of(context)?.isCurrent == true) {
+          unawaited(attach(dropped: d.files));
         }
       },
       child: Scaffold(

@@ -4,13 +4,19 @@ import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import 'bridge.dart';
 import 'live_items.dart';
+import 'upload_reference.dart';
 
 List<Obj> rows(dynamic value) =>
     value is List ? value.whereType<Obj>().toList() : [];
 String titleOf(Obj t) {
   for (final key in ['agentNickname', 'name', 'preview', 'agentRole']) {
     final text = t[key]?.toString().trim();
-    if (text != null && text.isNotEmpty) return text.split('\n').first;
+    if (text != null && text.isNotEmpty) {
+      final first = text.split('\n').first;
+      return uploadReference(first)?.name ??
+          (key == 'preview' ? truncatedUploadName(t[key].toString()) : null) ??
+          first;
+    }
   }
   return t['parentThreadId'] == null ? '新对话' : '子 Agent';
 }
@@ -859,10 +865,31 @@ class Session extends ChangeNotifier {
     emit();
   }
 
-  Future<void> send(String raw) async {
+  Future<void> send(
+    String raw, {
+    List<String> images = const [],
+    List<String> files = const [],
+  }) async {
     _checkWritable();
-    final text = raw.trim();
-    if (text.isEmpty || sending || loading || offline || compacting) return;
+    final hasAttachments = images.isNotEmpty || files.isNotEmpty;
+    if (images.length + files.length > 8 ||
+        [...images, ...files].any((p) => p.trim().isEmpty)) {
+      throw StateError('附件无效或超过 8 个');
+    }
+    if (hasAttachments && raw.trim() == '/compact') {
+      throw StateError('压缩会话不能同时发送附件');
+    }
+    // File references are for the host only. Image bytes are resolved by Codex
+    // from a separately validated localImage, never from the user's text.
+    final text = [
+      if (raw.trim().isNotEmpty) raw.trim(),
+      for (final path in files) 'Attached file: ${jsonEncode(path)}',
+    ].join('\n');
+    if (text.isEmpty && images.isEmpty) return;
+    if (sending || loading || offline || compacting) {
+      if (hasAttachments) throw StateError('当前暂时无法发送附件');
+      return;
+    }
     if (_changingAccess) throw StateError('正在切换审批方式');
     if (text == '/compact') {
       if (id == null || turn != null) throw StateError('请选择已有且空闲的会话');
@@ -886,7 +913,8 @@ class Session extends ChangeNotifier {
     error = null;
     emit();
     final input = [
-      {'type': 'text', 'text': text},
+      if (text.isNotEmpty) {'type': 'text', 'text': text},
+      for (final path in images) {'type': 'localImage', 'path': path},
     ];
     try {
       if (active != null) {

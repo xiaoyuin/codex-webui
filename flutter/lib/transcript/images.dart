@@ -4,10 +4,38 @@ final _dataImage = RegExp(
   r'^data:image/(png|jpeg|gif|bmp|avif|webp);base64,',
   caseSensitive: false,
 );
-final _attachment = RegExp(
-  r'^/.*?/tmp/attachment-[\w-]+/[^/]+\.(?:avif|bmp|gif|jpe?g|png|webp)$',
-  caseSensitive: false,
-);
+Iterable<Widget> _userText(String value) sync* {
+  if (!value.contains('Attached file: ')) {
+    yield Text(value);
+    return;
+  }
+  final text = <String>[];
+  for (final line in value.split('\n')) {
+    final ref = uploadReference(line);
+    if (ref == null) {
+      text.add(line);
+    } else if (!ref.image) {
+      yield Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.insert_drive_file_outlined, size: 17),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                ref.name,
+                overflow: TextOverflow.ellipsis,
+                maxLines: 1,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+  }
+  if (text.isNotEmpty) yield Text(text.join('\n'));
+}
 
 List<Widget> _gallery(Transcript chat, Obj item, {String exclude = ''}) {
   final sources = <String, String>{};
@@ -61,15 +89,9 @@ List<Widget> _gallery(Transcript chat, Obj item, {String exclude = ''}) {
     } else if (item['type'] == 'userMessage' &&
         part['type'] == 'text' &&
         part['text'] is String) {
-      const prefix = 'Attached file: ';
       for (final line in const LineSplitter().convert(part['text'])) {
-        if (!line.startsWith(prefix)) continue;
-        try {
-          final path = jsonDecode(line.substring(prefix.length));
-          if (path is String && _attachment.hasMatch(path)) add(path);
-        } on FormatException {
-          /* Ordinary message text. */
-        }
+        final ref = uploadReference(line);
+        if (ref != null && ref.image) add(ref.path);
       }
     }
   }

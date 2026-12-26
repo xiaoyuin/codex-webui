@@ -1,4 +1,5 @@
 import { marked } from "marked";
+import { displayAttachmentText, uploadName } from "./attachments.js";
 import katex from "katex";
 import createDOMPurify from "dompurify";
 
@@ -110,8 +111,9 @@ export function renderImagePreview(source, { cwd = "", title = "", className = "
   const src = imageSource(source, cwd, true);
   if (!src) return "";
   const reference = parseFileReference(source);
-  const label = title || imageTitle(source);
-  return `<button type="button" class="message-image-button${className ? ` ${escapeHtml(className)}` : ""}" data-image-src="${escapeHtml(src)}" data-image-title="${escapeHtml(label)}"${reference ? ` data-image-path="${escapeHtml(reference.path)}"` : ""} aria-label="View image: ${escapeHtml(label)}"><img class="message-image" src="${escapeHtml(src)}" alt="${escapeHtml(title)}" loading="lazy" decoding="async"></button>`;
+  const name = reference && uploadName(reference.path);
+  const label = name || title || imageTitle(source);
+  return `<button type="button" class="message-image-button${className ? ` ${escapeHtml(className)}` : ""}" data-image-src="${escapeHtml(src)}" data-image-title="${escapeHtml(label)}"${reference && !name ? ` data-image-path="${escapeHtml(reference.path)}"` : ""} aria-label="View image: ${escapeHtml(label)}"><img class="message-image" src="${escapeHtml(src)}" alt="${escapeHtml(name || title)}" loading="lazy" decoding="async"></button>`;
 }
 
 function attributeValue(attributes, name) {
@@ -143,19 +145,22 @@ function renderLinks(html, cwd) {
 
 function renderFileReference(reference, label, cwd) {
   const suffix = citationSuffix(reference);
+  const name = uploadName(reference.path);
+  const display = name || reference.path;
+  if (name && label === escapeHtml(reference.path)) label = escapeHtml(name);
   const image = isImageReference(reference.path);
   if (image) {
-    const title = `View ${reference.path}${suffix}`;
-    return `<a class="file-citation image-citation" href="#file-reference" data-file-reference="${escapeHtml(reference.path)}" data-image-src="${escapeHtml(localImageUrl(reference.path, cwd))}" data-image-title="${escapeHtml(imageTitle(reference.path))}" data-image-path="${escapeHtml(reference.path)}"${reference.lineStart == null ? "" : ` data-file-line-start="${reference.lineStart}"`}${reference.lineEnd == null ? "" : ` data-file-line-end="${reference.lineEnd}"`} title="${escapeHtml(title)}">${label}</a>`;
+    const title = `View ${display}${suffix}`;
+    return `<a class="file-citation image-citation" href="#file-reference" data-file-reference="${escapeHtml(reference.path)}" data-image-src="${escapeHtml(localImageUrl(reference.path, cwd))}" data-image-title="${escapeHtml(imageTitle(reference.path))}" data-image-path="${escapeHtml(display)}"${reference.lineStart == null ? "" : ` data-file-line-start="${reference.lineStart}"`}${reference.lineEnd == null ? "" : ` data-file-line-end="${reference.lineEnd}"`} title="${escapeHtml(title)}">${label}</a>`;
   }
   const preview = TEXT_PREVIEW_EXTENSION.test(reference.path);
   const url = escapeHtml(localDownloadUrl(reference.path, cwd));
   const previewAttributes = preview ? ` data-file-preview="${url}"${MARKDOWN_EXTENSION.test(reference.path) ? ' data-file-markdown' : ''}` : "";
   if (reference.lineStart == null) {
     const filename = imageTitle(reference.path);
-    return `<a class="file-citation file-download" href="${url}" data-file-download="${escapeHtml(reference.path)}" download="${escapeHtml(filename)}"${previewAttributes} title="${escapeHtml(`${preview ? 'Preview' : 'Download'} ${reference.path}`)}">${label}</a>`;
+    return `<a class="file-citation file-download" href="${url}" data-file-download="${escapeHtml(reference.path)}" download="${escapeHtml(filename)}"${previewAttributes} title="${escapeHtml(`${preview ? 'Preview' : 'Download'} ${display}`)}">${label}</a>`;
   }
-  const title = `Open ${reference.path}${suffix}`;
+  const title = `Open ${display}${suffix}`;
   return `<a class="file-citation" href="#file-reference" data-file-reference="${escapeHtml(reference.path)}" data-file-line-start="${reference.lineStart}"${reference.lineEnd == null ? "" : ` data-file-line-end="${reference.lineEnd}"`}${previewAttributes} title="${escapeHtml(title)}">${label}</a>`;
 }
 
@@ -297,7 +302,9 @@ function sanitizeHtml(html) {
 
 export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
   const protectedBlocks = [];
-  const { text: protectedText } = renderMath(stripAgentInternalMarkup(source), protectedBlocks);
+  const display = displayAttachmentText(stripAgentInternalMarkup(source), name =>
+    stash(protectedBlocks, `📎 ${escapeHtml(name)}`));
+  const { text: protectedText } = renderMath(display, protectedBlocks);
   const text = protectCodexFileCitations(padCjkEmphasis(protectedText), cwd, protectedBlocks);
   marked.setOptions({ gfm: true, breaks: true });
   let html = marked.parse(text, { async: false });

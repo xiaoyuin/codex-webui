@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:path_provider/path_provider.dart';
 import 'bridge.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 String sessionKey(Uri site) =>
     'webui.${sha256.convert(utf8.encode(site.origin))}';
@@ -22,9 +23,67 @@ bool allowedLogin(Uri site, Uri target) =>
     target.userInfo.isEmpty &&
     (site.origin == target.origin ||
         target.port == 443 &&
-            RegExp(
-              r'^[a-z0-9-]+\.cloudflareaccess\.com$',
-            ).hasMatch(target.host));
+            (target.host == 'dash.cloudflare.com' ||
+                RegExp(
+                  r'^[a-z0-9-]+\.cloudflareaccess\.com$',
+                ).hasMatch(target.host)));
+
+/// Navigation consent is per app origin + exact IdP origin, never a wildcard.
+/// It cannot authorize a session or change the final callback check.
+class LoginNavigation {
+  LoginNavigation(this.site);
+  final Uri site;
+  final _approved = <String>{};
+  final _pending = <String, Future<bool>>{};
+  static String _key(Uri site) => '${sessionKey(site)}.providers';
+  static Future<void> forget(Uri site) async {
+    await (await SharedPreferences.getInstance()).remove(_key(site));
+  }
+
+  Future<bool> allow(Uri target, Future<bool> Function(String) ask) {
+    if (target.scheme != 'https' ||
+        target.host.isEmpty ||
+        target.userInfo.isNotEmpty) {
+      return Future.value(false);
+    }
+    if (allowedLogin(site, target)) return Future.value(true);
+    if (target.port != 443) return Future.value(false);
+    final origin = target.origin;
+    if (_approved.contains(origin)) return Future.value(true);
+    return _pending.putIfAbsent(
+      origin,
+      () => _decide(origin, ask).whenComplete(() {
+        _pending.remove(origin);
+      }),
+    );
+  }
+
+  Future<bool> _decide(String origin, Future<bool> Function(String) ask) async {
+    SharedPreferences? prefs;
+    try {
+      prefs = await SharedPreferences.getInstance();
+      if (prefs.getStringList(_key(site))?.contains(origin) == true) {
+        return true;
+      }
+    } catch (_) {
+      /* Ask in memory if preferences aren't available. */
+    }
+    if (!await ask(origin)) return false;
+    _approved.add(origin);
+    try {
+      if (prefs != null) {
+        final key = _key(site);
+        await prefs.setStringList(
+          key,
+          {...?prefs.getStringList(key), origin}.toList(),
+        );
+      }
+    } catch (_) {
+      /* Session-only consent. */
+    }
+    return true;
+  }
+}
 
 // Read only the application grant for the exact HTTPS host. Never use the
 // identity provider or Access team-domain session in the native transport.
@@ -69,6 +128,7 @@ class AppLogin {
   }
 
   Future<void> clearAccess() async {
+    await LoginNavigation.forget(site);
     if (site.scheme != 'https' || site.port != 443) return;
     final store = CookieManager.instance(
       webViewEnvironment: await environment(),
@@ -173,6 +233,7 @@ class _AccessState extends State<AccessPage> {
   String? problem, domain;
   int progress = 0;
   bool finished = false;
+  late final navigation = LoginNavigation(widget.site);
   Future<void> complete(InAppWebViewController c, WebUri? url) async {
     if (finished ||
         !mounted ||
@@ -260,31 +321,31 @@ class _AccessState extends State<AccessPage> {
                 if (url == null || url.scheme != 'https') {
                   return NavigationActionPolicy.CANCEL;
                 }
-                if (action.isForMainFrame && !allowedLogin(widget.site, url)) {
-                  if (!mounted ||
-                      url.userInfo.isNotEmpty ||
-                      url.host.isEmpty ||
-                      url.port != 443) {
+                if (action.isForMainFrame) {
+                  final approved = await navigation.allow(url, (origin) async {
+                    if (!mounted || finished) return false;
+                    return await showDialog<bool>(
+                          context: context,
+                          builder: (c) => AlertDialog(
+                            title: const Text('信任此身份提供方？'),
+                            content: Text('$origin\n仅对此服务器记住选择。'),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(c, false),
+                                child: const Text('取消'),
+                              ),
+                              TextButton(
+                                onPressed: () => Navigator.pop(c, true),
+                                child: const Text('信任并继续'),
+                              ),
+                            ],
+                          ),
+                        ) ==
+                        true;
+                  });
+                  if (!mounted || finished || !approved) {
                     return NavigationActionPolicy.CANCEL;
                   }
-                  final allow = await showDialog<bool>(
-                    context: context,
-                    builder: (c) => AlertDialog(
-                      title: const Text('继续到身份提供方？'),
-                      content: Text(url.origin),
-                      actions: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(c, false),
-                          child: const Text('取消'),
-                        ),
-                        TextButton(
-                          onPressed: () => Navigator.pop(c, true),
-                          child: const Text('继续'),
-                        ),
-                      ],
-                    ),
-                  );
-                  if (allow != true) return NavigationActionPolicy.CANCEL;
                 }
                 return NavigationActionPolicy.ALLOW;
               },

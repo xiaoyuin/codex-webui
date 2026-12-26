@@ -15,6 +15,7 @@ function plainDirectory(path) {
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { policy, rootMode, answer } from './policy.mjs';
+import { displayAttachmentPreview } from './public/attachments.js';
 const nativePermissions = {
   'workspace-write': { id: ':workspace', type: 'workspaceWrite' },
   'read-only': { id: ':read-only', type: 'readOnly' },
@@ -643,7 +644,7 @@ export function bridge(request, send, broadcast, home, base) {
         }) => ({
           id,
           name,
-          preview: preview?.slice(0, 180),
+          preview: preview == null ? undefined : displayAttachmentPreview(preview).slice(0, 180),
           cwd,
           projectId,
           projectless,
