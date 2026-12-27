@@ -19,6 +19,7 @@ const BROWSER_RPC_METHODS = new Set([
   "host/pending",
   "host/access/confirm",
   "host/reviewer/set",
+  "host/queue/add",
   "thread/compact/start",
   "thread/readState/update",
   "thread/start",

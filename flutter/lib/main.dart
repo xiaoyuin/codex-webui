@@ -6,6 +6,8 @@ import 'access.dart';
 import 'labels.dart';
 import 'dart:async';
 import 'connections.dart';
+import 'reading_history.dart';
+import 'history_cache.dart';
 import 'session.dart';
 import 'workspace.dart';
 
@@ -74,7 +76,14 @@ class MyApp extends StatelessWidget {
 }
 
 class Login extends StatefulWidget {
-  const Login({super.key, this.prefs, this.book, this.createBridge});
+  const Login({
+    super.key,
+    this.prefs,
+    this.book,
+    this.createBridge,
+    this.openHistory,
+  });
+  final Future<ReadingHistory?> Function(Uri, Vault)? openHistory;
   final Preferences? prefs;
   final Connections? book;
   final Bridge Function(Uri)? createBridge;
@@ -216,8 +225,23 @@ class _LoginState extends State<Login> {
   Future<void> forget(Uri url, AppLogin access) async {
     _drafts.remove(url.origin);
     _attachmentDrafts.remove(url.origin);
+    _active?.historyCache?.close();
     await _book?.remove(url);
     await access.clearAccess();
+  }
+
+  Future<ReadingHistory?> _openHistory(Uri site, Vault vault) async {
+    if (widget.openHistory != null) return widget.openHistory!(site, vault);
+    if (widget.createBridge != null) return null;
+    final disk = await HistoryCache.open(site, vault);
+    return disk == null
+        ? null
+        : ReadingHistory(
+            read: disk.read,
+            write: disk.write,
+            remove: disk.remove,
+            onClose: disk.close,
+          );
   }
 
   Future<void> connect() async {
@@ -231,6 +255,7 @@ class _LoginState extends State<Login> {
     Bridge? client;
     Session? session;
     bool entered = false;
+    ReadingHistory? history;
     try {
       final url = endpoint(site.text);
       final access = AppLogin(url, Navigator.of(context));
@@ -314,23 +339,56 @@ class _LoginState extends State<Login> {
               }
             },
           );
-      await bridge.connect(password.text, setup: setup);
-      if (!current()) return;
-      password.clear();
-      confirm.clear();
-      setup = false;
-      final config = await bridge.config();
-      if (!current()) return;
-      final active = _active = session = Session(bridge, config);
-      active.restoreId = book?.prefs.getString('thread:${url.origin}');
-      await active.load();
-      if (!current()) return;
-      try {
-        await book?.activate(url);
-      } catch (_) {
-        storageWarning();
+      if (book != null) {
+        try {
+          history = await _openHistory(url, book.vault);
+        } catch (_) {
+          /* Cache is optional. */
+        }
+        if (!current()) return;
       }
+      final active = _active = session = Session(
+        bridge,
+        <String, dynamic>{},
+        historyCache: history,
+      );
+      active.restoreId = book?.prefs.getString('thread:${url.origin}');
+      final cached =
+          !manual &&
+          !setup &&
+          history != null &&
+          entries.any((e) => e.origin == url.origin) &&
+          await active.restoreLibrary();
       if (!current()) return;
+      Future<void> activate() async {
+        if (!current() || _active != active) return;
+        try {
+          await book?.activate(url);
+        } catch (_) {
+          storageWarning();
+        }
+      }
+
+      if (!cached) {
+        await bridge.connect(password.text, setup: setup);
+        if (!current()) return;
+        password.clear();
+        confirm.clear();
+        setup = false;
+        active.config.addAll(await bridge.config());
+        if (!current()) return;
+        await active.load();
+        if (!current()) return;
+        await activate();
+        if (!current()) return;
+      } else {
+        // Keep this same route (and scroll position) during reconnection.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (current() && _active == active) {
+            unawaited(active.connectLibrary(activate));
+          }
+        });
+      }
       entered = true;
       setState(() {
         busy = false;
@@ -372,6 +430,7 @@ class _LoginState extends State<Login> {
         });
       }
     } finally {
+      if (session == null) history?.close();
       if (_active == session) {
         session?.dispose();
         _active = null;

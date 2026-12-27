@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show IOException;
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import 'bridge.dart';
 import 'live_items.dart';
 import 'upload_reference.dart';
+import 'reading_history.dart';
 
 List<Obj> rows(dynamic value) =>
     value is List ? value.whereType<Obj>().toList() : [];
@@ -32,11 +34,66 @@ String displayError(Object e) => e is FormatException
     ? '请求超时，请刷新核对结果。'
     : '$e'.replaceFirst('Exception: ', '');
 
+enum SendResult { sent, queued, cancelled }
+
+class QueueUncertain extends StateError {
+  QueueUncertain() : super('排队结果未知，请先在桌面端核对，避免重复发送。');
+}
+
 class Session extends ChangeNotifier {
-  Session(this.api, this.config) {
+  Session(this.api, this.config, {this.historyCache}) {
     _sub = api.events.listen(_event);
   }
   final Channel api;
+  final ReadingHistory? historyCache;
+  bool _readingCopy = false;
+  bool _missingSelection = false;
+  final _readingUpdates = <String>{};
+  final _cachedPrefix = <String>{};
+  bool get readingCopy => _readingCopy;
+  Future<void> flushHistory() async {
+    await historyCache?.flush();
+  }
+
+  Future<bool> restoreLibrary() async {
+    final cached = await historyCache?.library();
+    if (_disposed || cached == null || cached.isEmpty || threads.isNotEmpty) {
+      return false;
+    }
+    threads = cached;
+    offline = true;
+    emit();
+    return true;
+  }
+
+  Future<void> _previewHistory(int stamp, String key) async {
+    final copy = await historyCache?.thread(key);
+    if (_disposed ||
+        stamp != _page ||
+        id != key ||
+        turns.isNotEmpty ||
+        (!loading && !offline)) {
+      return;
+    }
+    if (copy != null && copy.isNotEmpty) {
+      turns = copy;
+      _readingCopy = true;
+      emit();
+    }
+  }
+
+  void _saveHistory() {
+    final key = id;
+    if (!_disposed &&
+        !offline &&
+        !_readingCopy &&
+        !archived &&
+        key != null &&
+        !_deleting.contains(key)) {
+      historyCache?.saveThread(key, turns);
+    }
+  }
+
   final Obj config;
   late final StreamSubscription<Obj> _sub;
   List<Obj> threads = [],
@@ -78,6 +135,21 @@ class Session extends ChangeNotifier {
   }
 
   String access = 'default';
+  bool _needsFullConfirmation = false;
+  bool get needsFullConfirmation =>
+      access == 'full-access' && _needsFullConfirmation;
+  // Capture the actual selection, not just the id (the same chat can reopen).
+  Object get sendTarget => (
+    _page,
+    id,
+    turn,
+    ownsTurn,
+    externalTurn,
+    running.contains(id),
+    current?['cwd'],
+  );
+  Object get sendContext =>
+      (sendTarget, _review, access, needsFullConfirmation);
   bool loading = false,
       sending = false,
       offline = false,
@@ -111,10 +183,6 @@ class Session extends ChangeNotifier {
     _active[key] = tid;
     running.add(key);
     if (key != id) return;
-    if (compacting && _compactTurn == null) {
-      _compactTimer?.cancel();
-      _compactTurn = tid;
-    }
     turn = tid;
     started = confirmed;
     retry = null;
@@ -138,6 +206,9 @@ class Session extends ChangeNotifier {
       failures.remove(key);
     }
     if (key != id) return;
+    if (turn == tid && current?['webExternalActive'] == true) {
+      current = {...current!, 'webExternalActive': false};
+    }
     if (tid == _compactTurn) {
       if (failures.contains(key) && status(t) != 'interrupted') {
         error = '压缩失败，请检查模型服务后重试';
@@ -176,7 +247,8 @@ class Session extends ChangeNotifier {
   final _seen = <(String, String)>{};
   Future<void> acknowledge() async {
     final key = id, revision = paintedRevision, stamp = _page;
-    if (key == null ||
+    if (_readingCopy ||
+        key == null ||
         revision == null ||
         _disposed ||
         archived ||
@@ -220,6 +292,7 @@ class Session extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    historyCache?.close();
     _page++;
     _index++;
     _retry?.cancel();
@@ -249,7 +322,9 @@ class Session extends ChangeNotifier {
       current?['path']?.toString().contains('/archived_sessions/') == true;
 
   void _checkWritable() {
-    if (_disposed || offline) throw StateError('连接中断，请先刷新');
+    if (_readingCopy) throw StateError('本地记录只读，请先刷新');
+    if (_disposed || offline || loading) throw StateError('连接中断或正在加载，请先刷新');
+    if (current?['parentThreadId'] != null) throw StateError('子会话只读');
     if (archived) throw StateError('归档对话仅供查看');
     if (_deleting.contains(id)) throw StateError('正在删除会话');
   }
@@ -301,11 +376,13 @@ class Session extends ChangeNotifier {
     }
     try {
       await api.call('thread/delete', {'threadId': key});
+      unawaited(historyCache?.evict(key));
       if (_disposed || offline) return;
       _index++;
       _scheduleSidebar();
       _search.updateAll((_, n) => n + 1);
       threads = threads.where((t) => t['id'] != key).toList();
+      historyCache?.saveIndex(threads, partial: true);
       receipts.remove(key);
       failures.remove(key);
       running.remove(key);
@@ -321,6 +398,16 @@ class Session extends ChangeNotifier {
 
   final _search = <bool, int>{};
   Future<List<Obj>> searchThreads(String query, {bool archived = false}) async {
+    if (offline) {
+      final term = query.trim().toLowerCase();
+      return threads
+          .where(
+            (row) =>
+                (row['archived'] == true) == archived &&
+                titleOf(row).toLowerCase().contains(term),
+          )
+          .toList();
+    }
     final stamp = (_search[archived] ?? 0) + 1;
     _search[archived] = stamp;
     final results = <String, Obj>{}, seen = <String>{};
@@ -435,6 +522,7 @@ class Session extends ChangeNotifier {
   Future<void> _pages(int stamp, bool more, bool metadata) async {
     final target = _depth + (more ? 1 : 0);
     final visible = <String, Obj>{}, seen = <String>{};
+    final library = <String, Obj>{};
     String? next;
     var depth = 0;
     do {
@@ -469,6 +557,11 @@ class Session extends ChangeNotifier {
       for (final row in rows(page['data'])) {
         final key = row['id'];
         if (key is! String || row['parentThreadId'] != null) continue;
+        if (_missingSelection && key == id) continue;
+        if (historyCache != null &&
+            (library.length < 500 || key == id || key == restoreId)) {
+          library[key] = row;
+        }
         final state = page['readStates']?[key];
         _receipt(key, state, since);
         _summary(row, since);
@@ -487,6 +580,13 @@ class Session extends ChangeNotifier {
       if (depth == target || next == null) {
         _depth = target;
         threads = visible.values.toList();
+        if (historyCache != null) {
+          final saved = library[id ?? restoreId];
+          historyCache!.saveIndex([
+            ?saved,
+            ...library.values.where((v) => v != saved),
+          ], partial: next != null);
+        }
         emit();
       }
     } while (next != null && stamp == _index);
@@ -509,6 +609,7 @@ class Session extends ChangeNotifier {
   Future<({List<Obj> items, String? next})> history(
     String key, {
     String? before,
+    bool bridgeCache = false,
   }) async {
     final stamp = _page;
     final seen = <String>{}, items = <String, Obj>{};
@@ -537,9 +638,21 @@ class Session extends ChangeNotifier {
         items.putIfAbsent(t['id'], () => t);
       }
       next = p['nextCursor'];
-      if (next == null || seen.contains(next)) {
-        next = null;
+      if (next == null) break;
+      if (seen.contains(next)) {
+        // A stalled cursor is not the end of a cached history. Allow a
+        // later manual retry without looping or discarding the anchor.
+        if (!bridgeCache || !_readingCopy && _cachedPrefix.isEmpty) next = null;
         break;
+      }
+      // A text page can be entirely newer than the reading copy. Seek an
+      // overlap within the normal page budget; earlier() can continue it.
+      if (bridgeCache && _readingCopy) {
+        final cached = turns.where((t) => !_readingUpdates.contains(t['id']));
+        if (cached.isNotEmpty &&
+            !cached.any((t) => items.containsKey(t['id']))) {
+          continue;
+        }
       }
       if (items.values.any(
         (t) => rows(
@@ -555,16 +668,36 @@ class Session extends ChangeNotifier {
   Future<void> earlier() async {
     final stamp = _page, key = id, before = older;
     if (key == null || before == null) return;
-    final p = await history(key, before: before);
+    final p = await history(
+      key,
+      before: before,
+      bridgeCache: _cachedPrefix.isNotEmpty,
+    );
     if (stamp != _page || before != older) return;
     turns = {
-      for (final t in [...p.items, ...turns]) t['id']: t,
+      for (final t in [...turns])
+        if (!p.items.any((x) => x['id'] == t['id']) &&
+            _cachedPrefix.contains(t['id']))
+          t['id']: t,
+      for (final t in p.items) t['id']: t,
+      for (final t in turns)
+        if (!_cachedPrefix.contains(t['id'])) t['id']: t,
     }.values.toList();
+    _cachedPrefix.removeAll(p.items.map((t) => t['id']));
+    if (p.next == null) {
+      turns.removeWhere((t) => _cachedPrefix.contains(t['id']));
+      _cachedPrefix.clear();
+    }
     older = p.next;
+    _saveHistory();
     emit();
   }
 
   void fresh() {
+    _missingSelection = false;
+    _readingCopy = false;
+    _readingUpdates.clear();
+    _cachedPrefix.clear();
     _page++;
     _poll?.cancel();
     _dropCompact();
@@ -577,6 +710,7 @@ class Session extends ChangeNotifier {
     _override = false;
     _model = _effort = turn = older = error = retry = null;
     access = 'default';
+    _needsFullConfirmation = false;
     turns = [];
     pending = [];
     agents = [];
@@ -591,6 +725,17 @@ class Session extends ChangeNotifier {
     loading = true;
     emit();
     final stamp = _page, key = id!, since = _clock, version = _review;
+    if (offline) {
+      _readingCopy = true;
+      await _previewHistory(stamp, key);
+      if (stamp == _page) {
+        loading = false;
+        if (turns.isEmpty) error = '此会话还没有本地记录';
+        emit();
+      }
+      return;
+    }
+    if (historyCache != null) unawaited(_previewHistory(stamp, key));
     try {
       final info = await api.call('thread/read', {
         'threadId': key,
@@ -613,9 +758,19 @@ class Session extends ChangeNotifier {
       await refresh();
       if (stamp != _page) return;
       _restoreAccess(t, version);
+      _saveHistory();
       await Future.wait([guard(loadAgents), guard(loadPending)]);
     } catch (e) {
       if (stamp != _page) return;
+      if ((e is TimeoutException || e is IOException) && historyCache != null) {
+        if (turns.isEmpty) await _previewHistory(stamp, key);
+        if (stamp != _page) return;
+        if (_readingCopy) {
+          error = '正在显示本地记录，刷新后可继续发送。';
+          emit();
+          return;
+        }
+      }
       fresh();
       error = displayError(e);
       emit();
@@ -677,7 +832,7 @@ class Session extends ChangeNotifier {
 
   void _schedulePoll() {
     _poll?.cancel();
-    if (_disposed || offline || archived || id == null) return;
+    if (_disposed || offline || _readingCopy || archived || id == null) return;
     final busy = turn != null || compacting || running.contains(id);
     _poll = Timer(Duration(milliseconds: busy ? 800 : 2400), () async {
       final stamp = _page;
@@ -783,9 +938,29 @@ class Session extends ChangeNotifier {
         return;
       }
     } else {
-      final page = await history(key);
+      final page = await history(key, bridgeCache: true);
       if (stale()) return;
       incoming = page.items;
+      if (_readingCopy) {
+        // Preserve the contiguous, previously paged prefix and any live deltas
+        // that arrived during the read. The server replaces all overlapping text.
+        final ids = incoming.map((t) => t['id']).toSet();
+        final prefix = page.next != null
+            ? turns
+                  .where((t) => !_readingUpdates.contains(t['id']))
+                  .takeWhile((t) => !ids.contains(t['id']))
+                  .toList()
+            : <Obj>[];
+        final updates = turns
+            .where((t) => _readingUpdates.contains(t['id']))
+            .toList();
+        _cachedPrefix.addAll(prefix.map((t) => t['id'] as String));
+        _readingUpdates.clear();
+        _readingCopy = false;
+        turns = updates;
+        incoming = [...prefix, ...incoming];
+        older = page.next;
+      }
       if (turns.isEmpty ||
           turns.every((t) => incoming.any((x) => x['id'] == t['id']))) {
         older = page.next;
@@ -837,11 +1012,13 @@ class Session extends ChangeNotifier {
         unreadTurn == null ||
         incoming.any((t) => t['id'] == unreadTurn) ||
         turns.any((t) => t['id'] == unreadTurn);
-    if (latestOnly &&
-        (turn == tid || status(latest) != 'inProgress') &&
-        paintedRevision == revision &&
+    final unchangedPoll =
+        latestOnly &&
         existing != null &&
-        jsonEncode(existing) == jsonEncode(latest)) {
+        jsonEncode(existing) == jsonEncode(latest);
+    if (unchangedPoll &&
+        (turn == tid || status(latest) != 'inProgress') &&
+        paintedRevision == revision) {
       return;
     }
     if ((_terminal.contains((key, tid)) || tid == _closed[key]) &&
@@ -862,11 +1039,109 @@ class Session extends ChangeNotifier {
         }
       }
     }
+    // Desktop turns may never emit a socket completion on this connection.
+    if (latestOnly && !unchangedPoll) _saveHistory();
     emit();
   }
 
-  Future<void> send(
+  bool _activeWriter(Object e) {
+    if (e is TimeoutException || e is FormatException || e is IOException) {
+      return false;
+    }
+    if (e is RpcFailure) {
+      if (e.code == 'thread_active_writer' || e.code == 'desktop_writer') {
+        return true;
+      }
+      if (e.code != null &&
+          e.code != -32600 &&
+          e.code != '-32600' &&
+          e.code != 'codex_error') {
+        return false;
+      }
+    }
+    final message = displayError(e);
+    return message == 'thread_active_writer' ||
+        RegExp(
+          r'\balready has an active writer\b',
+          caseSensitive: false,
+        ).hasMatch(message);
+  }
+
+  static bool queueText(String text) =>
+      text.trim().isNotEmpty &&
+      !RegExp(r'^[!/]').hasMatch(text.trim()) &&
+      !RegExp(r'^\s*Attached file:', multiLine: true).hasMatch(text);
+
+  bool get externalTurn =>
+      !ownsTurn &&
+      !compacting &&
+      (turn != null || current?['webExternalActive'] == true);
+
+  bool get desktopQueueAvailable =>
+      current?['desktopQueueAvailable'] == true &&
+      id != null &&
+      current?['parentThreadId'] == null &&
+      !loading &&
+      !offline &&
+      !readingCopy &&
+      !archived;
+
+  // Register before dispatch so reconnecting or re-opening the chat cannot
+  // submit the same draft while its receipt is missing. Never persist drafts.
+  final _unverifiedQueues = <(String, String)>{};
+
+  Future<SendResult> _queueNext(
+    String key,
+    String text,
+    Object selection,
+    Future<bool> Function() confirm,
+  ) async {
+    bool ready() =>
+        selection == sendContext &&
+        desktopQueueAvailable &&
+        !_disposed &&
+        !_changingAccess &&
+        !compacting &&
+        !ownsTurn &&
+        pending.isEmpty &&
+        !needsFullConfirmation &&
+        !_deleting.contains(key);
+    if (!ready() || !await confirm() || !ready()) return SendResult.cancelled;
+    final messageId = const Uuid().v4();
+    final stamp = _page;
+    if (!_unverifiedQueues.add((key, text))) throw QueueUncertain();
+    final Obj ack;
+    try {
+      ack = await api.call('host/queue/add', {
+        'threadId': key,
+        'text': text,
+        'accessMode': access,
+        'clientUserMessageId': messageId,
+        'confirmed': true,
+      });
+    } catch (e) {
+      if (e is RpcFailure && e.code == 'queue_not_submitted') {
+        _unverifiedQueues.remove((key, text));
+        rethrow;
+      }
+      throw QueueUncertain();
+    }
+    final submission = ack['queuedSubmissionId'];
+    if (ack['threadId'] != key ||
+        ack['status'] != 'queued' ||
+        ack['clientUserMessageId'] != messageId ||
+        submission is! String ||
+        submission.trim().isEmpty) {
+      throw QueueUncertain();
+    }
+    if (stamp != _page || id != key) return SendResult.cancelled;
+    _unverifiedQueues.remove((key, text));
+    return SendResult.queued;
+  }
+
+  Future<SendResult> send(
     String raw, {
+    Future<bool> Function()? confirmQueue,
     List<String> images = const [],
     List<String> files = const [],
   }) async {
@@ -885,16 +1160,20 @@ class Session extends ChangeNotifier {
       if (raw.trim().isNotEmpty) raw.trim(),
       for (final path in files) 'Attached file: ${jsonEncode(path)}',
     ].join('\n');
-    if (text.isEmpty && images.isEmpty) return;
+    if (text.isEmpty && images.isEmpty) return SendResult.cancelled;
     if (sending || loading || offline || compacting) {
       if (hasAttachments) throw StateError('当前暂时无法发送附件');
-      return;
+      return SendResult.cancelled;
     }
     if (_changingAccess) throw StateError('正在切换审批方式');
+    if (_unverifiedQueues.contains((id, raw.trim()))) throw QueueUncertain();
+    if (needsFullConfirmation && text != '/compact') {
+      throw StateError('请先确认此会话的完全访问权限');
+    }
     if (text == '/compact') {
       if (id == null || turn != null) throw StateError('请选择已有且空闲的会话');
       await compact();
-      return;
+      return SendResult.sent;
     }
     final stamp = _page,
         selected = project,
@@ -907,7 +1186,11 @@ class Session extends ChangeNotifier {
         mode = access,
         choice = _override ? model : null,
         level = _override ? effort : null,
-        active = turn;
+        active = turn,
+        selection = sendContext;
+    final offer = !hasAttachments && queueText(text) && desktopQueueAvailable
+        ? confirmQueue
+        : null;
     var key = id;
     sending = true;
     error = null;
@@ -917,6 +1200,10 @@ class Session extends ChangeNotifier {
       for (final path in images) {'type': 'localImage', 'path': path},
     ];
     try {
+      if (externalTurn) {
+        if (key == null || offer == null) throw StateError('其他客户端正在执行此轮');
+        return await _queueNext(key, text, selection, offer);
+      }
       if (active != null) {
         if (!ownsTurn) throw StateError('当前轮不属于此服务，只能查看');
         await api.call('turn/steer', {
@@ -924,24 +1211,37 @@ class Session extends ChangeNotifier {
           'expectedTurnId': active,
           'input': input,
         });
-        return;
+        return SendResult.sent;
       }
       if (running.contains(key) || pending.isNotEmpty) {
         throw StateError('当前任务尚未结束');
       }
-      final result = key == null
-          ? await api.call('thread/start', {
-              'cwd': cwd,
-              'selectedProjectId': selected?['id'],
-              'accessMode': mode,
-              'model': ?choice,
-              'confirmedFullAccess': mode == 'full-access',
-            })
-          : await api.call('thread/resume', {
-              'threadId': key,
-              'accessMode': mode,
-            });
+      final Obj result;
+      if (key == null) {
+        result = await api.call('thread/start', {
+          'cwd': cwd,
+          'selectedProjectId': selected?['id'],
+          'accessMode': mode,
+          'model': ?choice,
+          'confirmedFullAccess': mode == 'full-access',
+        });
+      } else {
+        try {
+          result = await api.call('thread/resume', {
+            'threadId': key,
+            'accessMode': mode,
+          });
+        } catch (e) {
+          if (offer == null || !_activeWriter(e)) rethrow;
+          return await _queueNext(key, text, selection, offer);
+        }
+      }
       if (stamp != _page ||
+          offline ||
+          loading ||
+          readingCopy ||
+          externalTurn ||
+          needsFullConfirmation ||
           mode != access ||
           version != _review ||
           turn != null ||
@@ -981,6 +1281,7 @@ class Session extends ChangeNotifier {
         };
         key = id!;
         threads = [current!, ...threads.where((x) => x['id'] != key)];
+        historyCache?.saveIndex(threads, partial: true);
       }
       _nativeModel(t);
       _nativeModel(result);
@@ -1013,6 +1314,7 @@ class Session extends ChangeNotifier {
         _revision++;
         _schedulePoll();
       }
+      return SendResult.sent;
     } finally {
       if (stamp == _page) {
         sending = false;
@@ -1021,11 +1323,16 @@ class Session extends ChangeNotifier {
     }
   }
 
+  bool get canStop =>
+      !offline &&
+      !loading &&
+      !readingCopy &&
+      !archived &&
+      (ownsTurn || turn != null && turn == _compactTurn);
+
   Future<void> stop() async {
     _checkWritable();
-    if ((ownsTurn || turn != null && turn == _compactTurn) &&
-        id != null &&
-        !offline) {
+    if (canStop && id != null) {
       await api.call('turn/interrupt', {'threadId': id, 'turnId': turn});
     }
   }
@@ -1043,6 +1350,7 @@ class Session extends ChangeNotifier {
     _checkWritable();
     if (id == null ||
         turn != null ||
+        externalTurn ||
         compacting ||
         sending ||
         loading ||
@@ -1081,18 +1389,32 @@ class Session extends ChangeNotifier {
     final live = t['webLiveReview'];
     final matches = turn != null && live is Obj && live['turnId'] == turn;
     if (t['id'] != id || requireLive && !matches) return;
-    if (matches) _writer = turn;
+    if (matches) {
+      _writer = turn;
+    } else if (t['webExternalActive'] == true) {
+      _writer = null;
+      if (compacting) _dropCompact();
+    }
+    // Capabilities come from this read, not an older merged sidebar row.
+    current = {
+      ...current!,
+      'desktopQueueAvailable': t['desktopQueueAvailable'] == true,
+      'webExternalActive': t['webExternalActive'] == true,
+    };
     if (version != _review || _changingAccess) return;
     final mode = t['webAccessMode'];
-    final reviewer = matches && live['full'] != true
-        ? live['reviewer']
-        : t['webReviewer'];
-    access = mode == 'full-access'
-        ? 'full-access'
-        : reviewer == 'auto_review' ||
-              reviewer == null && mode == 'guardian-approvals'
-        ? 'guardian-approvals'
-        : 'default';
+    final reviewer = matches && live['full'] != true ? live['reviewer'] : null;
+    // A verified live override can differ from the saved reviewer. Otherwise
+    // prefer the selected native mode over legacy reviewer metadata.
+    if (mode == 'full-access' || reviewer == null && _modes.contains(mode)) {
+      access = mode;
+    } else {
+      access = (reviewer ?? t['webReviewer']) == 'auto_review'
+          ? 'guardian-approvals'
+          : 'default';
+    }
+    _needsFullConfirmation =
+        access == 'full-access' && t['webFullConfirmationRequired'] == true;
   }
 
   Future<void> setAccess(String mode) async {
@@ -1104,11 +1426,13 @@ class Session extends ChangeNotifier {
         compacting) {
       throw StateError('当前无法更改审批方式');
     }
-    final stamp = _page, key = id, active = turn, full = mode == 'full-access';
+    // Never address a reviewer change to a desktop-owned turn. Only request
+    // a saved choice for the next turn, subject to the gateway's checks.
+    final stamp = _page,
+        key = id,
+        active = ownsTurn ? turn : null,
+        full = mode == 'full-access';
     final reviewer = mode == 'guardian-approvals' ? 'auto_review' : 'user';
-    if (key != null && !full && active != null && !ownsTurn) {
-      throw StateError('当前轮不属于此服务');
-    }
     _changingAccess = true;
     _review++;
     try {
@@ -1137,8 +1461,17 @@ class Session extends ChangeNotifier {
         if (r['status'] == 'deferred') error = '权限将在下一轮生效';
       }
       access = mode;
+      _needsFullConfirmation = false;
+      if (current != null) {
+        current = {
+          ...current!,
+          'webAccessMode': mode,
+          'webFullConfirmationRequired': false,
+        };
+      }
     } finally {
       if (stamp == _page) {
+        _review++; // Discard metadata read while the choice was in flight.
         _changingAccess = false;
         emit();
       }
@@ -1167,11 +1500,23 @@ class Session extends ChangeNotifier {
     }
     if (offline || _disposed) return;
     if (kind == 'host/access/changed' || kind == 'host/reviewer/changed') {
-      if (id == null || event['threadId'] != id || _changingAccess) return;
+      if (id == null ||
+          event['threadId'] != id ||
+          _changingAccess ||
+          event['turnId'] != null && event['turnId'] != turn) {
+        return;
+      }
       if (kind == 'host/access/changed' && _modes.contains(event['mode'])) {
+        // A broadcast is not the acknowledgement of this client's consent.
+        _needsFullConfirmation =
+            event['mode'] == 'full-access' &&
+            (access != 'full-access' ||
+                _needsFullConfirmation ||
+                event['webFullConfirmationRequired'] == true);
         access = event['mode'];
       } else if (kind == 'host/reviewer/changed' &&
           ['auto_review', 'user'].contains(event['reviewer'])) {
+        _needsFullConfirmation = false;
         access = event['reviewer'] == 'auto_review'
             ? 'guardian-approvals'
             : 'default';
@@ -1186,6 +1531,7 @@ class Session extends ChangeNotifier {
     if (p is! Obj) return;
     final data = event['payload'] as Obj;
     final key = p['threadId'], method = data['method'];
+    if (_missingSelection && key == id) return;
     if (method == 'thread/started' && p['thread'] is Obj) {
       final row = p['thread'] as Obj;
       if (row['parentThreadId'] != null) {
@@ -1202,6 +1548,7 @@ class Session extends ChangeNotifier {
         <String, dynamic>{...?old, ...row},
         ...threads.where((t) => t['id'] != row['id']),
       ];
+      historyCache?.saveIndex(threads, partial: true);
       emit();
       return;
     }
@@ -1213,6 +1560,7 @@ class Session extends ChangeNotifier {
           if (t['id'] == key) {...t, 'name': p['name']} else t,
       ];
       if (key == id) current = {...current!, 'name': p['name']};
+      historyCache?.saveIndex(threads, partial: true);
       emit();
       return;
     }
@@ -1261,7 +1609,11 @@ class Session extends ChangeNotifier {
           if (t['id'] == key) {...t, 'status': state} else t,
       ];
       if (key == id) {
-        current = {...current!, 'status': state};
+        current = {
+          ...current!,
+          'status': state,
+          if (status(updated) != 'active') 'webExternalActive': false,
+        };
         _schedulePoll();
       }
       emit();
@@ -1305,6 +1657,12 @@ class Session extends ChangeNotifier {
       update = {'id': tid, 'status': 'failed', 'error': detail};
     }
     if (method == 'turn/started') {
+      // Only the gateway's start notification can correlate a compact job.
+      // A rollout poll can be reporting the desktop writer instead.
+      if (key == id && compacting && _compactTurn == null) {
+        _compactTimer?.cancel();
+        _compactTurn = tid;
+      }
       _begin(key, tid);
       if (key == id) _schedulePoll();
     } else if (method == 'turn/completed' || method == 'error') {
@@ -1325,6 +1683,7 @@ class Session extends ChangeNotifier {
       return;
     }
     _revision++;
+    if (_readingCopy) _readingUpdates.add(tid);
     final old = turns.where((v) => v['id'] == tid).firstOrNull;
     final items = rows(old?['items']);
     final item = p['item'];
@@ -1366,6 +1725,11 @@ class Session extends ChangeNotifier {
         if (v['id'] == tid) row else v,
       if (old == null) row,
     ];
+    if (method == 'turn/completed' ||
+        method == 'item/completed' ||
+        method == 'error') {
+      _saveHistory();
+    }
     emit();
   }
 
@@ -1378,23 +1742,61 @@ class Session extends ChangeNotifier {
     );
   }
 
+  Future<void> Function()? _activateAfterConnect;
+  bool _needsConnect = false;
+  Future<void> connectLibrary(Future<void> Function() activate) async {
+    if (_disposed || !offline) return;
+    _needsConnect = true;
+    _activateAfterConnect = activate;
+    await reconnect();
+  }
+
   Future<void> reconnect() async {
     if (!offline || api is! Bridge || _disposed || _connecting) return;
     final connection = _connection;
     _connecting = true;
     _retry?.cancel();
     try {
-      await (api as Bridge).reconnect();
+      final bridge = api as Bridge;
+      if (_needsConnect) {
+        await bridge.connect('');
+        _needsConnect = false;
+      } else {
+        await bridge.reconnect();
+      }
       if (_disposed || connection != _connection) return;
+      if (_activateAfterConnect != null) {
+        final serverConfig = await bridge.config();
+        if (_disposed || connection != _connection) return;
+        config
+          ..clear()
+          ..addAll(serverConfig);
+      }
       _attempt = 0;
       offline = false;
       error = null;
       emit();
-      await guard(sync);
+      if (_activateAfterConnect != null) {
+        await sync();
+        if (_disposed || connection != _connection) return;
+        final done = _activateAfterConnect;
+        _activateAfterConnect = null;
+        await done?.call();
+      } else {
+        await guard(sync);
+      }
     } catch (e) {
       if (_disposed || connection != _connection) return;
+      if (_activateAfterConnect != null) {
+        offline = true;
+        if (e is SignInRequired || e is SetupRequired) {
+          error = '本地记录只读，请重新登录。';
+          emit();
+          return;
+        }
+      }
       _attempt++;
-      error = '连接中断，正在重连。若登录过期请重新连接。';
+      error = historyCache == null ? '连接中断，正在重连。若登录过期请重新连接。' : '离线 · 正在显示本地记录';
       emit();
       _schedule();
     } finally {
@@ -1409,16 +1811,44 @@ class Session extends ChangeNotifier {
     final stamp = _page;
     await load();
     final key = id;
-    if (stamp != _page || key == null) return;
+    if (stamp != _page || key == null || _missingSelection) return;
     final since = _clock,
         version = _review,
         rev = _revision,
         request = ++_metadata;
     _pendingReview = null;
-    final info = await api.call('thread/read', {
-      'threadId': key,
-      'includeTurns': false,
-    });
+    final Obj info;
+    try {
+      info = await api.call('thread/read', {
+        'threadId': key,
+        'includeTurns': false,
+      });
+    } on RpcFailure catch (e) {
+      if (stamp != _page || request != _metadata) return;
+      if (!_readingCopy) rethrow;
+      if (e.code != 'thread_not_found') {
+        // The library is live; only this selection failed verification.
+        error = displayError(e);
+        emit();
+        return;
+      }
+      // Workspace owns the composer. Keep its draft key read-only until the
+      // reader explicitly chooses a different chat (including New Chat).
+      _missingSelection = true;
+      _page++;
+      loading = false;
+      _clearActive(key);
+      turns = [];
+      _readingUpdates.clear();
+      threads = threads.where((row) => row['id'] != key).toList();
+      receipts.remove(key);
+      failures.remove(key);
+      unawaited(historyCache?.evict(key));
+      historyCache?.saveIndex(threads, partial: true);
+      error = '此对话已不存在，请选择其他对话或新建对话。';
+      emit();
+      return;
+    }
     if (stamp != _page || request != _metadata) return;
     final t = info['thread'];
     if (t is! Obj || t['id'] != key || t['parentThreadId'] != null) {
@@ -1451,6 +1881,7 @@ class Session extends ChangeNotifier {
       _pendingReview = (thread: t, version: version);
     }
     _restoreAccess(t, version, requireLive: rev != _revision);
+    _saveHistory();
     emit();
     await Future.wait([loadPending(), loadAgents()]);
   }

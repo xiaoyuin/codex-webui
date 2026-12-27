@@ -2,6 +2,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'access.dart' show sessionKey;
 import 'bridge.dart';
+import 'history_cache.dart';
 
 abstract interface class Vault {
   Future<String?> read(String key);
@@ -93,6 +94,7 @@ class Connections {
     if (last?.origin == site.origin) await prefs.remove(_active);
     await clearPassword(site);
     await vault.delete(sessionKey(site));
+    await HistoryCache.forget(site, vault);
     for (final key in ['folded', 'thread']) {
       await prefs.remove('$key:${site.origin}');
     }

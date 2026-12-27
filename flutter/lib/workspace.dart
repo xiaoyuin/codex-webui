@@ -63,10 +63,11 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   bool get _composerLocked =>
       _busy ||
       s.loading ||
+      s.readingCopy ||
       s.offline ||
       s.compacting ||
       s.archived ||
-      s.turn != null && !s.ownsTurn;
+      s.externalTurn && !s.desktopQueueAvailable;
   String query = '';
   String? panel;
   double width = 400;
@@ -492,6 +493,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) unawaited(s.flushHistory());
     if (state == AppLifecycleState.resumed) {
       unawaited(s.offline ? s.reconnect() : s.guard(s.sync));
     }
@@ -583,7 +585,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       back();
     } else if (panel != null) {
       show(null);
-    } else if (s.turn != null) {
+    } else if (s.canStop) {
       unawaited(s.guard(s.stop));
     } else {
       return false;
@@ -724,9 +726,41 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         return;
       }
       dismissMenu();
+      if (s.externalTurn &&
+          (attachments.isNotEmpty ||
+              mentions.isNotEmpty ||
+              !Session.queueText(text))) {
+        notice(
+          localized(
+            '仅可将纯文字排到下一轮。',
+            'Only plain text can be queued for the next turn.',
+          ),
+        );
+        return;
+      }
+      if (s.needsFullConfirmation && text.trim() != '/compact') {
+        final selection = s.sendContext;
+        if (!await _confirmFull() ||
+            !mounted ||
+            _composerLocked ||
+            selection != s.sendContext ||
+            input.text != text) {
+          return;
+        }
+        final origin = s.sendTarget;
+        await s.setAccess('full-access');
+        if (!mounted ||
+            s.sendTarget != origin ||
+            _composerLocked ||
+            s.access != 'full-access' ||
+            s.needsFullConfirmation ||
+            input.text != text) {
+          return;
+        }
+      }
       final images = <String>[], files = <String>[];
       if (attachments.isNotEmpty) {
-        final turn = s.turn, project = s.project, access = s.access;
+        final selection = s.sendContext, project = s.project;
         setState(() {
           s.error = null;
           uploading = true;
@@ -735,7 +769,11 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
           final path = await (s.api as Bridge).upload(item.name, item.bytes);
           (item.isImage ? images : files).add(path);
           if (!mounted || s.id != target) return;
-          if (s.turn != turn || s.access != access || s.project != project) {
+          if (s.loading ||
+              s.offline ||
+              s.readingCopy ||
+              s.sendContext != selection ||
+              s.project != project) {
             throw FormatException(
               localized(
                 '会话状态已变化，请确认后重新发送。',
@@ -746,11 +784,28 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         }
         setState(() => uploading = false);
       }
-      await s.send(text, images: images, files: files);
+      final result = await s.send(
+        text,
+        images: images,
+        files: files,
+        confirmQueue: mentions.isNotEmpty
+            ? null
+            : () async =>
+                  mounted &&
+                  input.text == text &&
+                  await _confirmQueue() &&
+                  mounted &&
+                  input.text == text,
+      );
+      if (!mounted || result == SendResult.cancelled) return;
       if (s.id != null) _prefs?.setString('thread:$_scope', s.id!);
-      if (!mounted) return;
       if (s.id != target && (target != null || text.trim() == '/compact')) {
         return;
+      }
+      if (result == SendResult.queued) {
+        notice(
+          localized('已排队，尚未发送。', 'Queued for the next turn. Not sent yet.'),
+        );
       }
       _attachments.remove(key);
       if (input.text == text) {
@@ -770,7 +825,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         drafts[draftKey] = input.text;
         _prefs?.setString('thread:$_scope', s.id!);
       }
-      s.error = displayError(e);
+      if (target != null && s.id != target) return;
+      s.error = e is QueueUncertain
+          ? localized(
+              e.message,
+              'Queue status unknown. Check on desktop before sending again to avoid duplicates.',
+            )
+          : displayError(e);
       s.emit();
     } finally {
       if (mounted && uploading) setState(() => uploading = false);
@@ -781,7 +842,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     _Source source = _Source.files,
     List<XFile>? dropped,
   }) async {
-    if (s.api is! Bridge || _composerLocked) return;
+    if (s.api is! Bridge || _composerLocked || s.externalTurn) return;
     setState(() => picking = true);
     try {
       final key = draftKey;
@@ -1304,7 +1365,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   Future<void> permissions() async {
-    final key = s.id;
+    final selection = s.sendContext;
     final catalog = s.api is Bridge
         ? s.api
               .call('permissionProfile/list', {
@@ -1346,13 +1407,53 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         ],
       ),
     );
-    if (mode == null || !mounted || key != s.id || s.access == mode) return;
-    if (mode == 'full-access') {
-      final ok = await showDialog<bool>(
+    if (mode == null ||
+        !mounted ||
+        selection != s.sendContext ||
+        (s.access == mode && !s.needsFullConfirmation)) {
+      return;
+    }
+    if (mode == 'full-access' && !await _confirmFull()) return;
+    if (!mounted || selection != s.sendContext) return;
+    await s.guard(() => s.setAccess(mode));
+  }
+
+  Future<bool> _confirmQueue() async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: Text(localized('排到下一轮？', 'Queue for the next turn?')),
+          content: Text(
+            localized(
+              '桌面端正在使用此会话。仅将文字加入下一轮，不会打断或修改当前任务。',
+              'Desktop is using this chat. Queue the text for the next turn without interrupting or changing the current task.',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c),
+              child: Text(tr('取消')),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: Text(localized('加入下一轮', 'Queue next turn')),
+            ),
+          ],
+        ),
+      ) ==
+      true;
+
+  Future<bool> _confirmFull() async =>
+      await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
           title: Text(tr('为此会话开启完全访问？')),
-          content: Text('Codex 将不受沙盒限制，且不再请求审批。正在执行的任务不会改变权限。'),
+          content: Text(
+            localized(
+              'Codex 将不受沙盒限制，且不再请求审批。正在执行的任务不会改变权限。',
+              'Codex will run without sandbox restrictions or approval prompts. This will not change a running task.',
+            ),
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(c),
@@ -1364,11 +1465,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
             ),
           ],
         ),
-      );
-      if (ok != true || key != s.id) return;
-    }
-    await s.guard(() => s.setAccess(mode));
-  }
+      ) ==
+      true;
 
   Map<String, String> get accessNames => {
     'default': tr('请求审批'),
@@ -1578,7 +1676,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       border: InputBorder.none,
                       hintText: s.archived
                           ? tr('归档对话仅供查看')
-                          : s.turn != null && !s.ownsTurn && !s.compacting
+                          : s.externalTurn
                           ? tr('其他客户端正在执行此轮')
                           : _plans.contains(draftKey)
                           ? tr('描述需要规划的任务…')
@@ -1596,7 +1694,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       builder: (anchor) => icon(
                         Icons.add_circle_outline,
                         tr('添加附件'),
-                        locked ? null : () => attachmentMenu(anchor),
+                        locked || s.externalTurn
+                            ? null
+                            : () => attachmentMenu(anchor),
                       ),
                     ),
                     icon(
@@ -1659,18 +1759,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                         final hasContent =
                             value.text.trim().isNotEmpty ||
                             attachments.isNotEmpty;
-                        final stop =
-                            s.turn != null && (!hasContent || s.compacting);
-                        final enabled = stop
-                            ? !s.offline && (s.ownsTurn || s.compacting)
-                            : !locked && hasContent;
+                        final stop = s.canStop && (!hasContent || s.compacting);
+                        final enabled = stop || !locked && hasContent;
                         return SizedBox.square(
                           dimension: 36,
                           child: IconButton.filled(
                             padding: EdgeInsets.zero,
                             tooltip: stop
                                 ? tr('停止')
-                                : s.turn != null
+                                : s.ownsTurn
                                 ? tr('追加指令')
                                 : tr('发送'),
                             style: IconButton.styleFrom(
@@ -1685,7 +1782,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                             icon: Icon(
                               stop
                                   ? Icons.stop_rounded
-                                  : s.turn != null
+                                  : s.ownsTurn
                                   ? Icons.subdirectory_arrow_left
                                   : Icons.arrow_upward,
                               size: 21,
@@ -2181,7 +2278,12 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                             const SizedBox(width: 12),
                             Expanded(
                               child: Text(
-                                s.error ?? tr('连接中断，正在重连…'),
+                                s.error ??
+                                    (s.historyCache != null
+                                        ? (widget.prefs?.language == 'en'
+                                              ? 'Offline · saved history'
+                                              : '离线 · 正在显示本地记录')
+                                        : tr('连接中断，正在重连…')),
                                 maxLines: tiny ? 1 : 3,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(

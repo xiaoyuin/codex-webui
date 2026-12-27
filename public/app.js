@@ -6,7 +6,7 @@ import { codexInterfaceMark } from './codex-brand.js';
 import { createDomI18n, createI18n } from './i18n.js';
 import { buildApprovalModel, createReviewPreferences, parseUnifiedDiff, permissionRows, splitDiffHunk, summarizeActivity, unifiedDiffFromFileChanges } from './codex-surfaces.js';
 import { browserSandboxFor, normalizeBrowserUrl } from './browser-panel.js';
-import { NO_ACTIVE_TURN, THREAD_NOT_FOUND, bridgeErrorCode, createBridgeError, threadInputErrorMessage } from './bridge-errors.js';
+import { NO_ACTIVE_TURN, THREAD_ACTIVE_WRITER, THREAD_NOT_FOUND, bridgeErrorCode, createBridgeError, threadInputErrorMessage } from './bridge-errors.js';
 import { beginPending, endPending, reducedMotion, revealScene } from './ui-motion.js';
 import lottie from 'lottie-web/build/player/lottie_light.js';
 import { Terminal } from '@xterm/xterm';
@@ -23,7 +23,15 @@ const reviewPreferences=createReviewPreferences(JSON.parse(localStorage.getItem(
 let reviewPatchState='undo';
 let sidePanelReturnFocus=null,summaryPanelReturnFocus=null,imageViewerReturnFocus=null;
 
-let pendingFullAccessAction='select',pendingFullThread=null;
+function confirmFullAccess(){
+  const dialog=$('#fullAccessDialog');
+  if(dialog.open)return Promise.resolve(false);
+  dialog.returnValue='';
+  return new Promise(resolve=>{
+    dialog.addEventListener('close',()=>resolve(dialog.returnValue==='confirm'),{once:true});
+    dialog.showModal();
+  });
+}
 const settingsCompact=matchMedia('(max-width:480px), (pointer:coarse) and (max-width:960px) and (max-height:540px)');
 let settingsMobileLayout=settingsCompact.matches;
 const createTerminalState=(hostId,panelId)=>({hostId,panelId,term:null,fit:null,ws:null,resizeObserver:null,reconnectTimer:null});
@@ -59,7 +67,13 @@ const WS_CONNECT_TIMEOUT_MS=5000;
 function transportSwitchError(){const error=new Error('Bridge transport changed');error.silentTransportSwitch=true;return error}
 function clearWsFallbackTimer(){clearTimeout(state.wsFallbackTimer);state.wsFallbackTimer=null}
 function rejectWebSocketPending(){for(const pending of state.pending.values())pending.reject(transportSwitchError());state.pending.clear()}
-async function postBridge(path,payload){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload),cache:'no-store'}),data=await response.json().catch(()=>({}));if(!response.ok)throw createBridgeError(data.error||'Codex bridge request failed',data.code);return data}
+function rpcError({error,code}){
+  const failure=createBridgeError(error||'Codex bridge request failed',code);
+  // The legacy display classifier also maps generic store conflicts to active writer.
+  failure.serverCode=code||error?.code;
+  return failure;
+}
+async function postBridge(path,payload){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload),cache:'no-store'}),data=await response.json().catch(()=>({}));if(!response.ok)throw rpcError(data);return data}
 function connectSse(){
   if(state.events)return;
   state.transport='sse';state.connected=false;setStatus('connecting','Connecting to Codex');syncTurnWorkingIndicator();
@@ -96,7 +110,7 @@ function connect(bridge){
 }
 function rpc(method,params={}){
   const id=state.rpcId++;
-  if(state.transport==='sse')return postBridge('/api/rpc',{id,method,params}).then(message=>{if(message.type!=='rpc/result')throw createBridgeError(message.error||'Codex bridge request failed',message.code);return message.result});
+  if(state.transport==='sse')return postBridge('/api/rpc',{id,method,params}).then(message=>{if(message.type!=='rpc/result')throw rpcError(message);return message.result});
   if(state.ws?.readyState===WebSocket.OPEN){try{state.ws.send(JSON.stringify({type:'rpc',id,method,params}));return new Promise((resolve,reject)=>state.pending.set(id,{resolve,reject}))}catch{fallbackToSse(state.ws);return Promise.reject(transportSwitchError())}}
   return Promise.reject(transportSwitchError());
 }
@@ -108,13 +122,14 @@ function respondToCodex(requestId,result,error){
 function handle(message){
   if(message.type==='host/access/changed'){
     if(message.mode==='full-access'&&message.threadId&&!reviewerRequests.has(message.threadId)){
-      fullSessions.add(message.threadId);acceptReviewer(message.threadId,'user');
+      const needsConfirmation=message.webFullConfirmationRequired===true||state.active?.webFullConfirmationRequired===true||state.permissionMode!=='full-access';
+      applyThreadAccess(message.threadId,'full-access',needsConfirmation);
     }
     return;
   }
   if(message.type==='host/reviewer/changed'){
-    if(!reviewerRequests.has(message.threadId)){
-      fullSessions.delete(message.threadId);acceptReviewer(message.threadId,message.reviewer);
+    if(message.threadId&&!reviewerRequests.has(message.threadId)&&['auto_review','user'].includes(message.reviewer)){
+      applyThreadAccess(message.threadId,message.reviewer==='auto_review'?'guardian-approvals':'default');
     }
     return;
   }
@@ -127,7 +142,7 @@ function handle(message){
   }
   if(message.type==='rpc/result'||message.type==='rpc/error'){
     const p=state.pending.get(message.id);if(!p)return;state.pending.delete(message.id);
-    message.type==='rpc/result'?p.resolve(message.result):p.reject(createBridgeError(message.error,message.code));return;
+    message.type==='rpc/result'?p.resolve(message.result):p.reject(rpcError(message));return;
   }
   if(message.type==='codex/notification') onNotification(message.payload.method,message.payload.params||{});
   if(message.type==='codex/request'){pendingRevision++;onServerRequest(message.payload)}
@@ -325,7 +340,7 @@ function permissionProfileId(mode=state.permissionMode){return String(mode||'').
 function autoReviewSupported(){return state.permissionVisibility.autoReview}
 function permissionModeDefinition(mode=state.permissionMode){if(permissionModes[mode])return{mode,...permissionModes[mode]};const profileId=permissionProfileId(mode),profile=profileId&&state.permissionProfiles.find(item=>item.id===profileId);return profile?{kind:'profile',mode,profileId,label:profile.id,description:profile.description||'Custom permission profile',icon:'file',allowed:profile.allowed!==false}:null}
 function permissionModeAvailable(mode=state.permissionMode){const selected=permissionModeDefinition(mode);if(!selected||selected.allowed===false)return false;if(mode==='guardian-approvals')return autoReviewSupported();if(mode==='full-access')return state.permissionVisibility.fullAccess;return true}
-function normalizePermissionMode(){if(permissionModeAvailable())return;state.permissionMode='default';localStorage.setItem('codex-webui-permission-mode','default')}
+function normalizePermissionMode(){if(permissionModeAvailable()||state.active?.webAccessMode===state.permissionMode)return;state.permissionMode='default';localStorage.setItem('codex-webui-permission-mode','default')}
 function selectedPermission(){normalizePermissionMode();return permissionModeDefinition()||{mode:'default',...permissionModes.default}}
 function setPermissionProfiles(profiles=[]){const seen=new Set;state.permissionProfiles=(Array.isArray(profiles)?profiles:[]).flatMap(profile=>{if(!profile||typeof profile.id!=='string')return[];const id=profile.id.trim(),key=id.toLocaleLowerCase();if(!id||id.startsWith(':')||RESERVED_PERMISSION_PROFILE_IDS.has(key)||seen.has(key))return[];seen.add(key);return[{id,description:typeof profile.description==='string'?profile.description:'',allowed:profile.allowed!==false}]});normalizePermissionMode();syncPermissionControl()}
 async function loadPermissionProfiles(){if(!state.connected)return;const requestId=permissionProfileRequestGate.next();try{const result=await rpc('permissionProfile/list',{cwd:permissionProfileCwd(),limit:100});if(permissionProfileRequestGate.isCurrent(requestId))setPermissionProfiles(result.data||[])}catch{if(permissionProfileRequestGate.isCurrent(requestId))setPermissionProfiles([])}}
@@ -370,13 +385,20 @@ function acceptReviewer(id,reviewer){
   reviewerChoices.set(id,reviewer);
   if(state.active?.id===id){reviewerVersion++;loadThreadAccess(id)}
 }
+function applyThreadAccess(id,mode,needsConfirmation=false){
+  if(state.active?.id===id){
+    state.active.webFullConfirmationRequired=needsConfirmation;
+    state.active.webAccessMode=mode;
+  }
+  if(mode==='full-access')fullSessions.add(id);else fullSessions.delete(id);
+  acceptReviewer(id,mode==='guardian-approvals'?'auto_review':'user');
+}
 function restoreReviewer(thread){
   if(!thread||thread.id!==state.active?.id||reviewerRequests.has(thread.id))return;
-  if(thread.webAccessMode==='full-access')fullSessions.add(thread.id);
-  else if(thread.webAccessMode)fullSessions.delete(thread.id);
+  const mode=thread.webAccessMode;
+  if(mode)return applyThreadAccess(thread.id,mode,mode==='full-access'&&thread.webFullConfirmationRequired===true);
   const live=thread.webLiveReview;
-  const value=live&&!live.full&&live.turnId===activeTurnId()?live.reviewer:thread.webReviewer;
-  acceptReviewer(thread.id,value);
+  acceptReviewer(thread.id,live&&!live.full&&live.turnId===activeTurnId()?live.reviewer:thread.webReviewer);
 }
 async function changeReviewer(threadId,turnId,mode){
   if(reviewerRequests.has(threadId))return;
@@ -385,8 +407,8 @@ async function changeReviewer(threadId,turnId,mode){
   const current=()=>state.active?.id===threadId;
   try{
     const result=await rpc('host/reviewer/set',{threadId,turnId,reviewer});
-    if(result.reviewer!==reviewer||!(turnId?['applied','appliedUnsaved','deferred']:['saved']).includes(result.status))throw Error('Unconfirmed reviewer');
-    fullSessions.delete(threadId);acceptReviewer(threadId,reviewer);
+    if(result.threadId!==threadId||result.reviewer!==reviewer||!(turnId?['applied','appliedUnsaved','deferred']:['saved']).includes(result.status))throw Error('Unconfirmed reviewer');
+    applyThreadAccess(threadId,mode);
     if(!current())return;
     if(result.status==='appliedUnsaved')toast(projectText('当前轮已切换，保存失败','Applied for this turn; not saved'),4200);
     else if(result.status==='deferred')toast(projectText('本轮仍为完全访问，新设置下一轮生效','Full access remains active until the next turn.'),4200);
@@ -404,8 +426,9 @@ async function saveConfirmedAccess(threadId){
   try{
     const r=await rpc('host/access/confirm',{threadId,confirmed:true});
     if(r?.threadId!==threadId||r.mode!=='full-access'||!['saved','deferred'].includes(r.status))throw Error('Unconfirmed access');
-    fullSessions.add(threadId);acceptReviewer(threadId,'user');
+    applyThreadAccess(threadId,'full-access');
     if(state.active?.id===threadId)toast(r.status==='deferred'?projectText('权限将在下一轮生效','Permission changes apply to the next turn.'):t('Full access'));
+    return true;
   }catch{
     if(state.active?.id===threadId)toast(projectText('未确认完全访问，请重新打开会话核对','Full access not confirmed. Reopen the chat to check.'),4000);
   }finally{
@@ -417,12 +440,12 @@ function setPermissionMode(mode){
   if(state.active?.id&&mode==='full-access')return saveConfirmedAccess(state.active.id);
   if(state.active?.id&&(mode==='default'||mode==='guardian-approvals')){
     closePermissionMenu();
-    return changeReviewer(state.active.id,activeTurnId()||null,mode);
+    return changeReviewer(state.active.id,externalWriter()?null:activeTurnId()||null,mode);
   }
   const selected=permissionModeDefinition(mode);
   const deferred=mode!==state.permissionMode&&Boolean(activeTurnId());
   state.permissionMode=mode;
-  if(state.active?.id){if(mode==='full-access')fullSessions.add(state.active.id);else fullSessions.delete(state.active.id)}
+  if(state.active?.id){fullSessions.delete(state.active.id);state.active.webFullConfirmationRequired=false}
   syncPermissionControl();closePermissionMenu();
   toast(deferred?(t('Tasks')==='任务'?'权限将在下一轮生效':'Permission changes apply to the next turn.'):selected.label);
 }
@@ -430,7 +453,15 @@ function setPermissionVisibility(kind,enabled){state.permissionVisibility[kind]=
 function openPermissionMenu(){closeModelMenu();syncPermissionControl();$('#permissionMenu').hidden=false;$('#modeButton').setAttribute('aria-expanded','true')}
 function closePermissionMenu(){const menu=$('#permissionMenu');menu.hidden=true;$('#modeButton').setAttribute('aria-expanded','false')}
 function togglePermissionMenu(){if($('#permissionMenu').hidden)openPermissionMenu();else closePermissionMenu()}
-function choosePermissionMode(mode){closePermissionMenu();if(reviewerRequests.has(state.active?.id))return;if(mode==='full-access'&&state.permissionMode!=='full-access'){pendingFullAccessAction='select';pendingFullThread=state.active?.id||null;const dialog=$('#fullAccessDialog');if(!dialog.open)dialog.showModal();return}setPermissionMode(mode)}
+async function choosePermissionMode(mode){
+  closePermissionMenu();
+  const threadId=state.active?.id,generation=composerDraftId;
+  if(reviewerRequests.has(threadId))return;
+  if(mode==='full-access'&&(state.permissionMode!=='full-access'||state.active?.webFullConfirmationRequired)){
+    if(!await confirmFullAccess()||state.active?.id!==threadId||generation!==composerDraftId)return;
+  }
+  setPermissionMode(mode);
+}
 
 function projectText(zh,en){return t('Tasks')==='任务'?zh:en}
 function initProjectPicker(){
@@ -1235,6 +1266,7 @@ async function openThread(id,fallbackSummary=null,ancestors=new Set()){
     if(result.readState?.revision)paintedReceipt={id,revision:result.readState.revision};
     requestAnimationFrame(()=>requestAnimationFrame(scheduleSeen));
     if(accessRevision===reviewerVersion)restoreReviewer(thread);
+    syncComposerSubmitState();
     addHistoryControl(id,result.nextCursor);
     revealScene(root);
     scrollOpenedThreadToBottom();
@@ -2043,23 +2075,13 @@ async function syncPendingApprovals(threadId){
     for(const req of data)if(req.params?.threadId===threadId)onServerRequest(req);
   }catch{/* A reconnect will retry the read, never a decision. */}
 }
+let visibleRefresh=null,turnRevision=0;
 function refreshVisibleTask(){
   const threadId=state.active?.id;
   if(!threadId||!state.connected)return;
   void syncPendingApprovals(threadId);
-  const previous=activeTurnId(),generation=activeThreadSyncGeneration,version=reviewerVersion;
-  {
-    // A completion can be missed while suspended. Don't infer idle from an old history page.
-    rpc('thread/read',{threadId,includeTurns:false}).then(({thread})=>{
-      if(generation!==activeThreadSyncGeneration||state.active?.id!==threadId||activeTurnId()!==previous)return;
-      if(thread?.id===threadId&&['idle','notLoaded'].includes(thread.status?.type)){
-        const job=compactionRequests.get(threadId);
-        if(job?.turnId)dropCompaction(threadId,job);
-        if(previous)setActiveTurnId('');
-      }
-      if(version===reviewerVersion)restoreReviewer(thread);
-    }).catch(()=>{});
-  }
+  // Invalidate an older poll, even if the visible turn ID hasn't changed.
+  visibleRefresh={generation:activeThreadSyncGeneration,version:reviewerVersion};
   scheduleActiveThreadSync(0);
 }
 async function onServerRequest(req){
@@ -2140,6 +2162,7 @@ async function resumeActiveThread() {
   const threadId = state.active.id, generation = activeThreadSyncGeneration;
   const accessMode=selectedPermission().mode;
   const resumed = await rpc('thread/resume', {threadId, excludeTurns: true,accessMode});
+  if(resumed?.thread?.id!==threadId)throw Error('Thread mismatch');
   if((accessMode==='guardian-approvals'&&resumed.reviewer!=='auto_review')||(accessMode==='full-access')!==(resumed.mode==='full-access'))throw Error('权限未生效，未发送');
   if (generation !== activeThreadSyncGeneration || threadId !== state.active?.id) return null;
   state.active = {...state.active, ...resumed.thread, turns: state.active.turns,
@@ -2156,6 +2179,10 @@ let composerDraftId = 0;
 
 // Drafts never leave this tab. No chat text is copied to persistent storage.
 const drafts=new Map();
+// Losing the receipt is not proof the host discarded the message. Keep this
+// guard across thread switches, even if the next attempt could send directly.
+const uncertainQueues=new Map();
+function warnUncertainQueue(){toast(t('Queue status unknown. Check this chat before sending again.'),5200)}
 const submitting=new Set();
 function currentDraft(){return {value:$('#prompt').value,mentions:[...state.composerMentions],attachments}}
 function storeDraft(key,draft){
@@ -2321,10 +2348,42 @@ async function startUpload(item) {
   }
 }
 
+function externalWriter(){
+  const thread=state.active,owner=thread?.webLiveReview?.turnId;
+  return thread?.webExternalActive===true&&(!owner||owner!==activeTurnId());
+}
+async function queueNextTurn(threadId,draft,accessMode,originChanged){
+  const text=draft.value.trim();
+  if(!text||draft.attachments.length||draft.mentions.length||/^[!/]/.test(text)||/^\s*Attached file:/im.test(text)){
+    toast(t('Only plain text can be queued. Remove attachments, mentions or commands.'));
+    return false;
+  }
+  if(!confirm(t('Another Codex app or CLI is running this task. Queue this message for the next turn? It won’t change the current turn.')))return false;
+  const clientUserMessageId=crypto.randomUUID();
+  try{
+    const ack=await rpc('host/queue/add',{threadId,text,accessMode,clientUserMessageId,confirmed:true});
+    if(ack?.threadId!==threadId||ack.status!=='queued'||ack.clientUserMessageId!==clientUserMessageId||
+      typeof ack.queuedSubmissionId!=='string'||!ack.queuedSubmissionId.trim())throw Error('Invalid queue receipt');
+    if(!originChanged())toast(t('Queued for the next turn. Not sent yet.'),4200);
+    return true;
+  }catch(error){
+    if(error?.serverCode==='queue_not_submitted'){
+      if(!originChanged()){
+        toast(projectText('未加入队列。请核对会话和权限后重试。','Not queued. Check the task and permissions before trying again.'),5200);
+        refreshVisibleTask();
+      }
+      return false;
+    }
+    if(!uncertainQueues.has(threadId))uncertainQueues.set(threadId,new Set());
+    uncertainQueues.get(threadId).add(text);
+    if(!originChanged())warnUncertainQueue();
+    return false;
+  }
+}
 const interruptingTurns=new Set();
 async function stopVisibleTurn(){
   const threadId=state.active?.id,turnId=activeTurnId();
-  if(!threadId||!turnId||interruptingTurns.has(turnId))return;
+  if(!threadId||!turnId||externalWriter()||interruptingTurns.has(turnId))return;
   if(!state.connected){toast(t('Connecting to Codex'));return}
   interruptingTurns.add(turnId);
   try{await rpc('turn/interrupt',{threadId,turnId})}
@@ -2337,6 +2396,7 @@ async function stopVisibleTurn(){
 async function submitPrompt(event){
   event.preventDefault();const key=state.active?.id||null;
   const value=$('#prompt').value.trim();
+  if($('#conversation').getAttribute('aria-busy')==='true')return toast(t('Loading conversation…'));
   if(!attachments.length && value.toLowerCase()==='/compact')return compactCurrentThread();
   if(compactionRequests.has(key)&&(!activeTurnId()||value||attachments.length)){
     toast(projectText('压缩结束后再发送','Wait for compaction to finish'));return;
@@ -2355,12 +2415,23 @@ async function submitDraft() {
   const original=currentDraft(), text=original.value.trim(), turnId=activeTurnId();
   if(turnId && !text && $('#sendButton').dataset.submitMode==='stop')return stopVisibleTurn();
   if(attachments.some(item=>!item.path) || (!text&&!attachments.length))return;
+  if(uncertainQueues.get(state.active?.id)?.has(text))return warnUncertainQueue();
   const warning=attachmentLimit(attachments.map(item=>item.file));
   if(warning)return toast(t(warning));
   const input=turnInput(text,attachments);
   const originThreadId=state.active?.id||null, generation=composerDraftId;
   let draftKey=originThreadId, optimisticId=null;
   const originChanged=()=>generation!==composerDraftId||(state.active?.id||null)!==draftKey;
+  if(state.active?.webFullConfirmationRequired){
+    syncComposerSubmitState();
+    const count=attachments.length,external=externalWriter();
+    const changed=()=>originChanged()||activeTurnId()!==turnId||externalWriter()!==external||
+      selectedPermission().mode!=='full-access'||$('#prompt').value!==original.value||
+      attachments!==original.attachments||attachments.length!==count||
+      state.composerMentions.length!==original.mentions.length||original.mentions.some((item,i)=>item!==state.composerMentions[i]);
+    if(!await confirmFullAccess()||changed()||reviewerRequests.has(originThreadId))return;
+    if(!await saveConfirmedAccess(originThreadId)||changed())return;
+  }
   readingHistory=false;
   if(!state.active)resetActiveThreadSync();
   $('#prompt').value='';
@@ -2368,8 +2439,30 @@ async function submitDraft() {
   attachments=[];
   renderContextTray();
   renderAttachments();
+  const accessMode=selectedPermission().mode;
+  const accessChanged=()=>selectedPermission().mode!==accessMode||state.active?.webFullConfirmationRequired||reviewerRequests.has(originThreadId);
   let sent=false;
+  const queue=()=>queueNextTurn(originThreadId,original,accessMode,originChanged);
+  // Only resume can establish that this submission never reached a turn.
+  const resume=async()=>{
+    if(originChanged()||accessChanged())return false;
+    try{return await resumeActiveThread()}
+    catch(error){
+      if(originChanged()||accessChanged()||error?.silentTransportSwitch)throw error;
+      const code=error?.serverCode;
+      const writerMessage=error.message===THREAD_ACTIVE_WRITER||/\balready has an active writer\b/i.test(error.message);
+      const conflict=code===THREAD_ACTIVE_WRITER||((!code||code==='codex_error')&&writerMessage);
+      if(code!=='desktop_writer'&&!(state.active.desktopQueueAvailable===true&&conflict))throw error;
+      sent=await queue();
+      return false;
+    }
+  };
   try {
+    if(externalWriter()){
+      if(state.active.desktopQueueAvailable!==true)throw createBridgeError('Already has an active writer',THREAD_ACTIVE_WRITER);
+      sent=await queue();
+      return;
+    }
     if(turnId&&state.active){
       const steer=async id=>{
         await rpc('turn/steer',{threadId:originThreadId,expectedTurnId:id,input});
@@ -2380,15 +2473,15 @@ async function submitDraft() {
         try {return await steer(turnId)}
         catch(error){
           if(originChanged()||bridgeErrorCode(error)!==THREAD_NOT_FOUND)throw error;
-          await resumeActiveThread();
-          if(originChanged())return;
+          if(!await resume()||originChanged()||accessChanged()||externalWriter())return;
           return await steer(turnId);
         }
       } catch(error) {
         if(originChanged()||bridgeErrorCode(error)!==NO_ACTIVE_TURN)throw error;
         if(activeTurnId()===turnId)setActiveTurnId('');
-        await syncActiveThread();
-        if(originChanged())return;
+        // A shared poll may have started before the rejected steer. Never fall
+        // through to turn/start on an invalidated or missing ownership read.
+        if(!await syncActiveThread()||originChanged()||accessChanged()||externalWriter())return;
         const refreshed=activeTurnId();
         if(refreshed&&refreshed!==turnId){
           try {return await steer(refreshed)}
@@ -2399,11 +2492,10 @@ async function submitDraft() {
         }
       }
     }
-    if(originChanged())return;
+    if(originChanged()||externalWriter())return;
     if(turnId&&!state.active)setActiveTurnId('');
     if(!state.active){
       const startingProjectless=state.projectless,cwd=$('#projectPath').textContent.replace(/^~/,state.config.home);
-      const accessMode=selectedPermission().mode;
       const res=await rpc('thread/start',{cwd,confirmedFullAccess:accessMode==='full-access',selectedProjectId:startingProjectless?null:selectedProjectId,accessMode,model:state.selectedModel,...permissionThreadPolicy(),sessionStartSource:'startup'});
       if(originChanged())return;
       if((accessMode==='guardian-approvals'&&res.reviewer!=='auto_review')||(res.mode==='full-access')!==(accessMode==='full-access'))throw Error('权限未生效，未发送');
@@ -2415,14 +2507,14 @@ async function submitDraft() {
       rememberActiveThread(state.active.id);
       renderContextUsage();renderHeader();renderThreads();
       $('#conversation').innerHTML='';
-    } else if(!await resumeActiveThread())return;
-    if(originChanged())return;
+    } else if(!await resume())return;
+    if(originChanged()||accessChanged()||externalWriter())return;
     optimisticId='local-'+Date.now();
     // The server only allows image reads after it records the user message.
     const content=original.attachments.filter(item=>item.image).map(item=>({type:'image',url:URL.createObjectURL(item.file),name:item.file.name}));
     if(input[0].type==='text')content.unshift({type:'text',text:displayAttachmentText(input[0].text)});
     upsertItem({id:optimisticId,type:'userMessage',content},'optimistic');
-    await rpc('turn/start',{threadId:state.active.id,accessMode:selectedPermission().mode,input,
+    await rpc('turn/start',{threadId:state.active.id,accessMode,input,
       model:(!originThreadId||modelOverride)?state.selectedModel:undefined,
       effort:(!originThreadId||effortOverride)?$('#effortSelect').value:undefined,
       cwd:state.active.cwd,...permissionTurnPolicy(state.active.cwd)});
@@ -2477,8 +2569,9 @@ function syncComposerSubmitState(){
   if(!button)return;
   const ready=attachments.every(item=>item.path);
   const hasInput=$('#prompt').value.trim() || (attachments.length && ready);
-  const mode=activeTurnId() ? (hasInput?'steer':'stop') : 'send';
-  const label=mode==='stop'?'Stop':mode==='steer'?'Steer':'Send message';
+  const mode=externalWriter()?(state.active.desktopQueueAvailable===true?'queue':'send'):
+    activeTurnId() ? (hasInput?'steer':'stop') : 'send';
+  const label=mode==='stop'?'Stop':mode==='steer'?'Steer':mode==='queue'?'Queue for next turn':'Send message';
   button.dataset.submitMode=mode;
   button.disabled=mode!=='stop' && (submitting.has(state.active?.id||null) || !hasInput || !ready);
   button.classList.toggle('stop',mode==='stop');
@@ -2506,7 +2599,11 @@ function syncTurnWorkingIndicator(){
   indicator.lastElementChild.textContent=label;
   turn.append(indicator);
 }
-function setActiveTurnId(turnId=''){const button=$('#sendButton');if(!button)return;button.dataset.turnId=turnId||'';syncComposerSubmitState();syncTurnWorkingIndicator()}
+function setActiveTurnId(turnId=''){
+  const button=$('#sendButton');if(!button)return;
+  if(activeTurnId()!==(turnId||''))turnRevision++;
+  button.dataset.turnId=turnId||'';syncComposerSubmitState();syncTurnWorkingIndicator();
+}
 function syncTurnRuntime(turn){
   const id=state.active?.id,job=compactionRequests.get(id);
 
@@ -2522,7 +2619,53 @@ function syncTurnRuntime(turn){
 }
 function syncTurnSnapshot(turn,threadId=state.active?.id){if(!turn||!threadId||threadId!==state.active?.id||pastTurns.has(threadId+':'+turn.id)||activeTurnId()&&activeTurnId()!==turn.id&&sidebarActiveTurns.get(threadId)===activeTurnId())return false;const root=$('#conversation'),nearBottom=nearConversationBottom(root),turns=state.active.turns||[],index=turns.at(-1)?.id===turn.id?turns.length-1:turns.findIndex(existing=>existing.id===turn.id);if(index<0)turns.push(turn);else turns[index]=turn;state.active.turns=turns;root.querySelectorAll('.conversation-loading').forEach(node=>node.remove());renderTurn(turn,root);syncTurnRuntime(turn);requestAnimationFrame(scheduleSeen);if(nearBottom){readingHistory=false;scrollBottom()}return true}
 function syncActiveThread(){if(activeThreadSyncPromise){if(activeThreadSyncPromiseGeneration===activeThreadSyncGeneration)return activeThreadSyncPromise;return activeThreadSyncPromise.then(()=>syncActiveThread())}activeThreadSyncPromiseGeneration=activeThreadSyncGeneration;activeThreadSyncPromise=runActiveThreadSync().finally(()=>{activeThreadSyncPromise=null});return activeThreadSyncPromise}
-async function runActiveThreadSync(){if(!state.active){scheduleActiveThreadSync();return}const generation=activeThreadSyncGeneration,threadId=state.active.id;let nextDelay=ACTIVE_THREAD_SYNC_IDLE_MS;try{const turn=await latestThreadTurn(threadId);if(generation!==activeThreadSyncGeneration||threadId!==state.active?.id)return;if(turn){const signature=JSON.stringify(turn);nextDelay=turn.status==='inProgress'?ACTIVE_THREAD_SYNC_ACTIVE_MS:ACTIVE_THREAD_SYNC_IDLE_MS;if(signature!==activeThreadSyncSignature){activeThreadSyncSignature=signature;syncTurnSnapshot(turn,threadId)}}}catch{}finally{if(generation===activeThreadSyncGeneration&&threadId===state.active?.id)scheduleActiveThreadSync(nextDelay)}}
+async function runActiveThreadSync(){
+  if(!state.active)return;
+  const generation=activeThreadSyncGeneration,threadId=state.active.id,revision=turnRevision,refresh=visibleRefresh;
+  const current=()=>generation===activeThreadSyncGeneration&&threadId===state.active?.id;
+  let nextDelay=ACTIVE_THREAD_SYNC_IDLE_MS;
+  try{
+    const turn=await latestThreadTurn(threadId).catch(()=>null);
+    if(!current())return;
+    // A live/history snapshot alone says nothing about who owns it. Read ownership
+    // after the snapshot and apply both together, even if history hasn't changed.
+    const metadata=await rpc('thread/read',{threadId,includeTurns:false}).catch(()=>null);
+    if(!current())return;
+    const thread=metadata?.thread;
+    if(refresh!==visibleRefresh){nextDelay=0;return}
+    if(thread?.id===threadId){
+      if(revision!==turnRevision){nextDelay=0;return}
+      const wasExternal=externalWriter();
+      const owner=!thread.webExternalActive&&thread.webLiveReview?.turnId;
+      state.active.webExternalActive=thread.webExternalActive;
+      state.active.webLiveReview=thread.webLiveReview;
+      state.active.desktopQueueAvailable=thread.desktopQueueAvailable;
+      const idle=['idle','notLoaded'].includes(thread.status?.type);
+      const waking=refresh?.generation===generation;
+      const finished=!thread.webExternalActive&&!owner&&
+        (wasExternal||idle&&(thread.webExternalActive===false||waking));
+      const job=compactionRequests.get(threadId);
+      if(waking&&finished&&idle&&job?.turnId)dropCompaction(threadId,job);
+      const nextTurn=owner||(finished?'':activeTurnId());
+      if(nextTurn!==activeTurnId())setActiveTurnId(nextTurn);
+      else syncComposerSubmitState();
+      if(waking&&refresh.version===reviewerVersion)restoreReviewer(thread);
+      visibleRefresh=null;
+      // An owner can finish or change between the live read and the metadata read.
+      if(owner&&(owner!==turn?.id||turn.status!=='inProgress')){
+        nextDelay=ACTIVE_THREAD_SYNC_ACTIVE_MS;
+        return;
+      }
+      if(finished&&turn?.status==='inProgress')return true;
+    }else if(thread||'webExternalActive' in state.active||state.active.desktopQueueAvailable)return;
+    if(turn?.status==='inProgress'||externalWriter())nextDelay=ACTIVE_THREAD_SYNC_ACTIVE_MS;
+    if(turn){
+      const signature=JSON.stringify(turn);
+      if(signature!==activeThreadSyncSignature&&syncTurnSnapshot(turn,threadId))activeThreadSyncSignature=signature;
+    }
+    return true;
+  }catch{}finally{if(current())scheduleActiveThreadSync(nextDelay)}
+}
 function resizePrompt(){
   const e=$('#prompt'),top=e.scrollTop;
   e.style.height='auto';e.style.height=Math.min(190,e.scrollHeight)+'px';
@@ -2952,7 +3095,7 @@ $('#sidebarBackdrop').onclick=()=>setMobileSidebarOpen(false);
 function setSidebarSearchOpen(open){const panel=$('#sidebarSearchPanel'),input=$('#threadSearch');panel.hidden=!open;$('#sidebarSearchButton').setAttribute('aria-expanded',String(open));if(open){if(!compactWidth.matches&&sidebarCollapsed)toggleSessionList();setMobileSidebarOpen(true);requestAnimationFrame(()=>input.focus());return}if(input.value){input.value='';searchChanged()}}
 function setSidebarHelpOpen(open){$('#sidebarHelpMenu').hidden=!open;$('#sidebarHelpButton').setAttribute('aria-expanded',String(open))}
 
-$('#newTab').onclick=()=>setSidePanelView('launcher','New tab');$('#reviewTab').onclick=()=>openReviewPanel(state.activeReview);$('#utilityTab').onclick=()=>setSidePanelView($('#utilityTab').dataset.sidePanelTab,$('#utilityTab').textContent);$('#openSidePanelTab').onclick=()=>setSidePanelView('launcher','New tab');for(const action of document.querySelectorAll('[data-side-panel-action]'))action.onclick=()=>action.dataset.sidePanelAction==='review'?openReviewPanel():openUtilityPanel(action.dataset.sidePanelAction);$('#browserAddressForm').onsubmit=event=>{event.preventDefault();navigateBrowser($('#browserUrl').value)};$('#browserBack').onclick=()=>moveBrowserHistory(-1);$('#browserForward').onclick=()=>moveBrowserHistory(1);$('#browserRefresh').onclick=()=>browserState.index>=0&&navigateBrowser(browserState.history[browserState.index],{push:false});$('#reviewMode').onclick=()=>{reviewPreferences.mode=reviewPreferences.mode==='unified'?'split':'unified';saveReviewPreferences();renderChanges()};$('#reviewWrap').onclick=()=>{reviewPreferences.wrap=!reviewPreferences.wrap;saveReviewPreferences();renderChanges()};$('#reviewExpand').onclick=()=>{reviewPreferences.expanded=!reviewPreferences.expanded;saveReviewPreferences();renderChanges()};$('#reviewPatch').onclick=applyActiveReviewPatch;$('#composer').addEventListener('submit',submitPrompt);$('#prompt').addEventListener('input',handlePromptInput);$('#prompt').addEventListener('keydown',handlePromptKeydown);$('#threadSearch').addEventListener('input',searchChanged);$('#modelButton').addEventListener('click',toggleModelMenu);$('#modeButton').onclick=togglePermissionMenu;$('#confirmFullAccess').onclick=()=>{const action=pendingFullAccessAction;$('#fullAccessDialog').close();if(action==='enable')setPermissionVisibility('fullAccess',true);else if((state.active?.id||null)===pendingFullThread)setPermissionMode('full-access');pendingFullAccessAction='select'};$('#fullAccessDialog').addEventListener('close',()=>{pendingFullAccessAction='select';syncPermissionSettings()});document.querySelector('[data-composer-control="dictation"]').onclick=()=>toast('Dictation requires the native desktop audio bridge.');$('#newTask').onclick=startNewTask;initProjectPicker();$('#projectButton').onclick=openProjectPicker;$('#composerProjectButton').onclick=openProjectPicker;$('#accountButton').onclick=e=>{e.stopPropagation();if(state.account?.type==='chatgpt')toggleAccountMenu();else openSettings()};$('#toggleSummaryPanel').onclick=()=>setSummaryPanelOpen($('#summaryPanel').hidden);$('#closeImageViewer').onclick=closeImageViewer;$('#imageViewerImage').onload=()=>{$('#imageViewerImage').hidden=false;$('#imageViewerError').hidden=true};$('#imageViewerImage').onerror=()=>{$('#imageViewerImage').hidden=true;$('#imageViewerError').hidden=false};$('#imageViewer').addEventListener('click',event=>{if(event.target===event.currentTarget)closeImageViewer()});$('#imageViewer').addEventListener('close',()=>{const image=$('#imageViewerImage');image.removeAttribute('src');if(imageViewerReturnFocus?.isConnected)imageViewerReturnFocus.focus();imageViewerReturnFocus=null});
+$('#newTab').onclick=()=>setSidePanelView('launcher','New tab');$('#reviewTab').onclick=()=>openReviewPanel(state.activeReview);$('#utilityTab').onclick=()=>setSidePanelView($('#utilityTab').dataset.sidePanelTab,$('#utilityTab').textContent);$('#openSidePanelTab').onclick=()=>setSidePanelView('launcher','New tab');for(const action of document.querySelectorAll('[data-side-panel-action]'))action.onclick=()=>action.dataset.sidePanelAction==='review'?openReviewPanel():openUtilityPanel(action.dataset.sidePanelAction);$('#browserAddressForm').onsubmit=event=>{event.preventDefault();navigateBrowser($('#browserUrl').value)};$('#browserBack').onclick=()=>moveBrowserHistory(-1);$('#browserForward').onclick=()=>moveBrowserHistory(1);$('#browserRefresh').onclick=()=>browserState.index>=0&&navigateBrowser(browserState.history[browserState.index],{push:false});$('#reviewMode').onclick=()=>{reviewPreferences.mode=reviewPreferences.mode==='unified'?'split':'unified';saveReviewPreferences();renderChanges()};$('#reviewWrap').onclick=()=>{reviewPreferences.wrap=!reviewPreferences.wrap;saveReviewPreferences();renderChanges()};$('#reviewExpand').onclick=()=>{reviewPreferences.expanded=!reviewPreferences.expanded;saveReviewPreferences();renderChanges()};$('#reviewPatch').onclick=applyActiveReviewPatch;$('#composer').addEventListener('submit',submitPrompt);$('#prompt').addEventListener('input',handlePromptInput);$('#prompt').addEventListener('keydown',handlePromptKeydown);$('#threadSearch').addEventListener('input',searchChanged);$('#modelButton').addEventListener('click',toggleModelMenu);$('#modeButton').onclick=togglePermissionMenu;$('#confirmFullAccess').onclick=()=>$('#fullAccessDialog').close('confirm');document.querySelector('[data-composer-control="dictation"]').onclick=()=>toast('Dictation requires the native desktop audio bridge.');$('#newTask').onclick=startNewTask;initProjectPicker();$('#projectButton').onclick=openProjectPicker;$('#composerProjectButton').onclick=openProjectPicker;$('#accountButton').onclick=e=>{e.stopPropagation();if(state.account?.type==='chatgpt')toggleAccountMenu();else openSettings()};$('#toggleSummaryPanel').onclick=()=>setSummaryPanelOpen($('#summaryPanel').hidden);$('#closeImageViewer').onclick=closeImageViewer;$('#imageViewerImage').onload=()=>{$('#imageViewerImage').hidden=false;$('#imageViewerError').hidden=true};$('#imageViewerImage').onerror=()=>{$('#imageViewerImage').hidden=true;$('#imageViewerError').hidden=false};$('#imageViewer').addEventListener('click',event=>{if(event.target===event.currentTarget)closeImageViewer()});$('#imageViewer').addEventListener('close',()=>{const image=$('#imageViewerImage');image.removeAttribute('src');if(imageViewerReturnFocus?.isConnected)imageViewerReturnFocus.focus();imageViewerReturnFocus=null});
 $('#sidebarSearchButton').onclick=event=>{event.stopPropagation();setSidebarSearchOpen($('#sidebarSearchPanel').hidden)};$('#sidebarSearchClose').onclick=()=>setSidebarSearchOpen(false);$('#sidebarHelpButton').onclick=event=>{event.stopPropagation();setSidebarHelpOpen($('#sidebarHelpMenu').hidden)};$('#sidebarHelpSettings').onclick=()=>{setSidebarHelpOpen(false);openSettings()};$('#sidebarHelpShortcuts').onclick=()=>{setSidebarHelpOpen(false);openSettings('keyboard-shortcuts')};$('#accountSettings').onclick=()=>openSettings();$('#accountProfile').onclick=()=>openSettings('profile');$('#accountUsage').onclick=()=>openSettings('profile');$('#accountShortcuts').onclick=()=>openSettings('keyboard-shortcuts');for(const button of document.querySelectorAll('[data-settings-page]'))button.onclick=()=>{
   const dialog=$('#settingsDialog'),mobile=settingsCompact.matches;
   const fromList=mobile&&settingsRoutePage()==='index';
@@ -2960,7 +3103,7 @@ $('#sidebarSearchButton').onclick=event=>{event.stopPropagation();setSidebarSear
   if(fromList)history.pushState({...history.state,codexWebuiSettings:true,settingsFromList:true},'',`/settings/${button.dataset.settingsPage}`);
   setSettingsPage(button.dataset.settingsPage,{updateRoute:!fromList});
   if(mobile)dialog.querySelector('[data-settings-content]:not([hidden]) .settings-mobile-back')?.focus({preventScroll:true});
-};$('#settingsAutoReviewToggle').onchange=event=>setPermissionVisibility('autoReview',event.currentTarget.checked);$('#settingsTaskNotifyToggle').onchange=event=>setTaskNotifyEnabled(event.currentTarget.checked);$('#settingsFullAccessToggle').onchange=event=>{if(!event.currentTarget.checked){setPermissionVisibility('fullAccess',false);return}event.currentTarget.checked=false;pendingFullAccessAction='enable';const dialog=$('#fullAccessDialog');if(!dialog.open)dialog.showModal()};$('#accountLogout').onclick=async()=>{if(!confirm('Log out?'))return;try{await rpc('account/logout');toggleAccountMenu(false);await loadAccount(true)}catch(error){toast(error.message)}};$('#settingsDialog').addEventListener('cancel',event=>{event.preventDefault();closeSettings()});
+};$('#settingsAutoReviewToggle').onchange=event=>setPermissionVisibility('autoReview',event.currentTarget.checked);$('#settingsTaskNotifyToggle').onchange=event=>setTaskNotifyEnabled(event.currentTarget.checked);$('#settingsFullAccessToggle').onchange=async event=>{if(!event.currentTarget.checked){setPermissionVisibility('fullAccess',false);return}event.currentTarget.checked=false;if(await confirmFullAccess())setPermissionVisibility('fullAccess',true)};$('#accountLogout').onclick=async()=>{if(!confirm('Log out?'))return;try{await rpc('account/logout');toggleAccountMenu(false);await loadAccount(true)}catch(error){toast(error.message)}};$('#settingsDialog').addEventListener('cancel',event=>{event.preventDefault();closeSettings()});
 $('#languageSelect').value=i18n.preference;
 $('#languageSelect').onchange=event=>i18n.setPreference(event.currentTarget.value);
 function refreshLocalizedRuntime(){

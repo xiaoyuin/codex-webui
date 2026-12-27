@@ -20,6 +20,17 @@ Uri endpoint(String value) {
   return uri;
 }
 
+class RpcFailure implements Exception {
+  RpcFailure(Obj reply)
+    : code = reply['code'],
+      message = reply['error']?.toString() ?? '请求失败';
+  final Object? code;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 abstract interface class Channel {
   Future<Obj> call(String method, [Obj params = const {}]);
   Stream<Obj> get events;
@@ -366,7 +377,7 @@ class Bridge implements Channel, WebApi, TerminalApi {
           final c = _pending.remove(m['id']);
           if (c == null) return;
           if (type == 'rpc/error') {
-            c.completeError(Exception(m['error'] ?? '请求失败'));
+            c.completeError(RpcFailure(m));
           } else {
             c.complete(
               m['result'] is Obj ? m['result'] as Obj : <String, dynamic>{},
@@ -440,11 +451,11 @@ class Bridge implements Channel, WebApi, TerminalApi {
     if (_sse != null) {
       final gen = _generation;
       final reply = await postJson('/api/rpc', m);
-      if (gen != _generation ||
-          reply['id'] != id ||
-          reply['type'] != 'rpc/result') {
-        throw Exception(reply['error'] ?? '未收到正确的回复');
+      if (gen != _generation || reply['id'] != id) {
+        throw Exception('未收到正确的回复');
       }
+      if (reply['type'] == 'rpc/error') throw RpcFailure(reply);
+      if (reply['type'] != 'rpc/result') throw Exception('未收到正确的回复');
       return reply['result'] is Obj ? reply['result'] as Obj : {};
     }
     final c = Completer<Obj>();

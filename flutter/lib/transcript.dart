@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_math_fork/flutter_math.dart' show Math, MathStyle;
 import 'package:highlight/highlight.dart' as hl;
@@ -14,6 +15,7 @@ part 'transcript/links.dart';
 part 'transcript/images.dart';
 part 'transcript/markdown.dart';
 part 'transcript/activity.dart';
+part 'transcript/reading_anchor.dart';
 
 String _error(dynamic e) =>
     '${e is Map ? e['message'] ?? '未知错误' : e ?? '未知错误'}';
@@ -233,11 +235,14 @@ class Transcript extends StatelessWidget {
           if (e.single) flush();
           batch.add(e);
           if (e.single) flush();
-        } else if (i['type'] == 'agentMessage' && i['phase'] != 'commentary') {
-          answers.add(item(i));
         } else {
-          flush();
-          stream.add(item(i));
+          final row = KeyedSubtree(key: ValueKey(i['id'] ?? n), child: item(i));
+          if (i['type'] == 'agentMessage' && i['phase'] != 'commentary') {
+            answers.add(row);
+          } else {
+            flush();
+            stream.add(row);
+          }
         }
       }
       flush();
@@ -258,42 +263,51 @@ class Transcript extends StatelessWidget {
       return [...stream, ...answers];
     }
 
+    Key turnKey(int i) => ValueKey<Object>(turns[i]['id'] ?? i);
+    late final indices = <Key, int>{
+      for (var i = 0; i < turns.length; i++) turnKey(i): turns.length - 1 - i,
+    };
     return _Selection(
       key: ValueKey(thread['id']),
       onQuote: onQuote,
-      child: ListView.builder(
+      child: _ReadingList(
         controller: scroll,
         reverse: true,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         itemCount: turns.length + (earlier == null ? 0 : 1),
+        findChildIndexCallback: (key) => indices[key],
         itemBuilder: (_, index) {
           if (index == turns.length) {
             return TextButton(onPressed: earlier, child: const Text('加载更早的消息'));
           }
-          final t = turns[turns.length - 1 - index];
+          final i = turns.length - 1 - index;
+          final t = turns[i];
           final reason = t['error'];
-          return DefaultTextStyle.merge(
-            style: const TextStyle(fontSize: 15, height: 1.5),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ...timeline(t, index),
-                if (status(t) == 'failed' ||
-                    reason != null && status(t) != 'inProgress')
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(
-                      '本轮失败：${_error(reason)}',
-                      style: TextStyle(color: colors.error),
+          return KeyedSubtree(
+            key: turnKey(i),
+            child: DefaultTextStyle.merge(
+              style: const TextStyle(fontSize: 15, height: 1.5),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ...timeline(t, i),
+                  if (status(t) == 'failed' ||
+                      reason != null && status(t) != 'inProgress')
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        '本轮失败：${_error(reason)}',
+                        style: TextStyle(color: colors.error),
+                      ),
                     ),
-                  ),
-                if (status(t) == 'interrupted')
-                  const Text(
-                    '已停止',
-                    style: TextStyle(color: Colors.grey, fontSize: 12),
-                  ),
-              ],
+                  if (status(t) == 'interrupted')
+                    const Text(
+                      '已停止',
+                      style: TextStyle(color: Colors.grey, fontSize: 12),
+                    ),
+                ],
+              ),
             ),
           );
         },
