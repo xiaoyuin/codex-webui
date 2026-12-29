@@ -7,6 +7,7 @@ import 'package:markdown/markdown.dart' as md;
 
 import '../bridge.dart';
 import '../session.dart';
+import '../video_preview.dart';
 
 String? _root(Session s) {
   final current = s.current;
@@ -193,6 +194,17 @@ class _TreeState extends State<_Tree> {
   );
 
   Future<void> _open(_Entry? entry) async {
+    if (entry != null && isVideoPath(entry.path)) {
+      await showVideoPreview(
+        context,
+        label: entry.name,
+        source: entry.path,
+        api: widget.session.api,
+        cwd: widget.root,
+        save: widget.saveFile,
+      );
+      return;
+    }
     final stamp = ++request;
     setState(() {
       preview = entry;
@@ -405,6 +417,8 @@ class _TreeState extends State<_Tree> {
                   Icon(
                     entry.folder
                         ? (open ? Icons.folder_open : Icons.folder_outlined)
+                        : isVideoPath(entry.path)
+                        ? Icons.play_circle_outline
                         : Icons.insert_drive_file_outlined,
                     size: 18,
                     color: Theme.of(context).colorScheme.onSurfaceVariant,

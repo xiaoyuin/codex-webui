@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { statSync, createReadStream, existsSync, readFileSync } from "node:fs";
+import { statSync, existsSync, readFileSync } from "node:fs";
+import { sendLocalFile } from './video-stream.mjs';
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, relative, resolve, extname, basename } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -15,6 +16,7 @@ import { createTerminalSession, normalizeTerminalResize, resolveTerminalCwd } fr
 import { readWorkspaceContext } from "./workspace-context.js";
 import { searchWorkspaceFiles } from "./file-search.js";
 import { resolveLocalFile } from "./file-service.js";
+import { chatDownloads } from "./chat-downloads.mjs";
 import { chatImages } from "./chat-images.mjs";
 import { bridge } from "./native.mjs";
 import { createSidebarProjects } from "./sidebar-projects.js";
@@ -62,6 +64,7 @@ if (projectless && !configuredReviewRoot) {
 }
 const defaultCwd = resolve(process.env.CODEX_WEBUI_CWD || (projectless ? homeDir : appRoot));
 const browseRoots = defaultBrowseRoots(homeDir);
+const downloads = chatDownloads(homeDir);
 const imageIndex = chatImages(homeDir, undefined, join(appRoot, "tmp"));
 const fileRoots = [...new Set([...browseRoots, defaultCwd, resolve(tmpdir()), resolve("/tmp")])];
 const reviewRoots = [resolve(configuredReviewRoot || defaultCwd)];
@@ -122,6 +125,7 @@ function startCodex() {
     connected = false;
     accountLoader.invalidate();
     native.reset();
+    downloads.reset();
     reviewDiffs.clear();
     broadcast({ type: "bridge/status", status: "disconnected", code, signal });
     for (const item of pending.values()) item.reject(new Error("Codex app-server exited"));
@@ -200,6 +204,7 @@ function handleCodex(message: any) {
   if (message.method) {
     native.note(message);
     imageIndex.note(message);
+    downloads.note(message);
     if (message.method === "project/changed" || message.method === "thread/project/updated") sidebarProjects.invalidate();
     if (message.method === "account/updated") accountLoader.invalidate();
     if (message.method === "turn/diff/updated") reviewDiffs.record(message.params || {});
@@ -290,6 +295,7 @@ async function dispatchBrowserMessage(message: any) {
         [result.thread] = await sidebarProjects.group([result.thread], resolve(codexSessionsRoot, ".."));
       }
       imageIndex.rpc(message.method, params, result);
+      downloads.rpc(message.method, params, result);
       recordThreadPathsFromRpc(result);
       recordReviewDiffsFromRpc(message.method, params, result);
       return { type: "rpc/result", id, result };
@@ -652,29 +658,21 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/api/files/download") {
-    if (req.method !== "GET") {
-      res.writeHead(405, { "content-type": "application/json; charset=utf-8", allow: "GET", "cache-control": "no-store" });
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "content-type": "application/json; charset=utf-8", allow: "GET, HEAD", "cache-control": "no-store" });
       res.end(JSON.stringify({ error: "Method not allowed" }));
       return;
     }
     try {
-      const file = resolveLocalFile(url.searchParams.get("path"), {
-        cwd: url.searchParams.get("cwd") || defaultCwd,
-        home: homeDir,
-        allowedRoots: fileRoots,
-      });
-      res.writeHead(200, {
-        "content-type": "application/octet-stream",
-        "content-length": String(file.size),
-        "content-disposition": `attachment; filename="download"; filename*=UTF-8''${encodeContentDispositionFilename(file.filename)}`,
-        "cache-control": "no-store",
-        "cross-origin-resource-policy": "same-origin",
-        "x-content-type-options": "nosniff",
-      });
-      const stream = createReadStream(file.path);
-      stream.on("error", () => res.destroy());
-      req.on("aborted", () => stream.destroy());
-      stream.pipe(res);
+      if (url.searchParams.getAll("path").length !== 1 || url.searchParams.getAll("cwd").length > 1) throw Error("Invalid file request");
+      const root = url.searchParams.get("cwd") || defaultCwd;
+      const raw = url.searchParams.get("path");
+      const inline = url.searchParams.get('stream') === '1';
+      const file = downloads.isManaged(raw, root)
+        ? downloads.open(raw, root)
+        : resolveLocalFile(raw, { cwd: root, home: homeDir, unlimitedVideo: true, allowedRoots:  fileRoots,
+            excludedRoots: [resolve(homeDir, ".codex", "worktrees")] });
+      sendLocalFile(req, res, file, inline, encodeContentDispositionFilename(file.filename));
     } catch {
       res.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
       res.end(JSON.stringify({ error: "File unavailable" }));

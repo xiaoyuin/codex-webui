@@ -362,6 +362,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('正在生成图片…'), findsOneWidget);
       expect(find.text('图片生成失败'), findsOneWidget);
+      expect(api.images.map((v) => v.$3), isNot(contains('/work/seen.webp')));
+      await tester.ensureVisible(find.text('查看图片'));
+      await tester.tap(find.text('查看图片'));
+      await tester.pumpAndSettle();
       expect(
         api.images.map((v) => v.$3),
         unorderedEquals([
@@ -536,9 +540,9 @@ void main() {
         tester.getTopLeft(find.text('finished')).dy,
         greaterThan(tester.getTopLeft(find.text('已工作 1m 7s')).dy),
       );
-      expect(find.textContaining('test foo'), findsNothing);
-      await tester.tap(find.textContaining('3 项活动'));
-      await tester.pumpAndSettle();
+      expect(find.textContaining('终端  失败  test foo'), findsOneWidget);
+      expect(find.text('found'), findsNothing);
+      expect(find.textContaining('-old\n+new'), findsNothing);
       expect(find.textContaining('missing foo'), findsNothing);
       await tester.tap(find.textContaining('test foo'));
       await tester.pumpAndSettle();
@@ -582,8 +586,11 @@ void main() {
       ]),
     );
     expect(find.text('上下文已压缩'), findsOneWidget);
-    expect(find.text('running'), findsOneWidget);
+    expect(find.text('running'), findsNothing);
     expect(find.textContaining('思考'), findsOneWidget);
+    await tester.tap(find.textContaining('思考'));
+    await tester.pumpAndSettle();
+    expect(find.text('running'), findsOneWidget);
     expect(find.text('本轮失败：broken'), findsOneWidget);
     await tester.tap(find.textContaining('计划').last);
     await tester.pumpAndSettle();

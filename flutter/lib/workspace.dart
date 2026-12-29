@@ -20,6 +20,7 @@ import 'terminal_pane.dart';
 import 'preferences.dart';
 import 'session.dart';
 import 'transcript.dart';
+import 'work_status.dart';
 
 part 'composer_attachments.dart';
 
@@ -68,6 +69,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       s.compacting ||
       s.archived ||
       s.externalTurn && !s.desktopQueueAvailable;
+  bool get _authorizeFirst => s.needsFullConfirmation;
+  bool get _submissionBlocked => s.pending.isNotEmpty || _authorizeFirst;
   String query = '';
   String? panel;
   double width = 400;
@@ -711,13 +714,22 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     return true;
   }
 
-  Future<void> send() async {
+  Future<void> send(Object contextAtBuild, {bool queue = false}) async {
+    // Bind the action to the rendered turn. Enter and normal sends never
+    // consent to queueing, even if a writer conflict is discovered later.
+    if (contextAtBuild != s.sendContext ||
+        queue != s.externalTurn ||
+        _composerLocked ||
+        _submissionBlocked) {
+      return;
+    }
     final text = input.text, key = draftKey;
     final target = s.id;
-    if (_composerLocked || text.trim().isEmpty && attachments.isEmpty) return;
+    if (text.trim().isEmpty && attachments.isEmpty) return;
     if (text.trim() == '/compact' && _rejectAttachedCompact()) return;
     try {
-      if (_match?.slash == true &&
+      if (!queue &&
+          _match?.slash == true &&
           catalog.containsKey(_match!.query) &&
           suggestions.isNotEmpty) {
         await pickSuggestion(
@@ -726,7 +738,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         return;
       }
       dismissMenu();
-      if (s.externalTurn &&
+      if (queue &&
           (attachments.isNotEmpty ||
               mentions.isNotEmpty ||
               !Session.queueText(text))) {
@@ -738,26 +750,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         );
         return;
       }
-      if (s.needsFullConfirmation && text.trim() != '/compact') {
-        final selection = s.sendContext;
-        if (!await _confirmFull() ||
-            !mounted ||
-            _composerLocked ||
-            selection != s.sendContext ||
-            input.text != text) {
-          return;
-        }
-        final origin = s.sendTarget;
-        await s.setAccess('full-access');
-        if (!mounted ||
-            s.sendTarget != origin ||
-            _composerLocked ||
-            s.access != 'full-access' ||
-            s.needsFullConfirmation ||
-            input.text != text) {
-          return;
-        }
-      }
+      // Send never requests a permission change. Only the shield can do that.
       final images = <String>[], files = <String>[];
       if (attachments.isNotEmpty) {
         final selection = s.sendContext, project = s.project;
@@ -788,14 +781,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         text,
         images: images,
         files: files,
-        confirmQueue: mentions.isNotEmpty
-            ? null
-            : () async =>
-                  mounted &&
-                  input.text == text &&
-                  await _confirmQueue() &&
-                  mounted &&
-                  input.text == text,
+        confirmQueue: queue
+            ? () async => mounted && s.externalTurn && input.text == text
+            : null,
       );
       if (!mounted || result == SendResult.cancelled) return;
       if (s.id != null) _prefs?.setString('thread:$_scope', s.id!);
@@ -1418,31 +1406,6 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     await s.guard(() => s.setAccess(mode));
   }
 
-  Future<bool> _confirmQueue() async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: Text(localized('排到下一轮？', 'Queue for the next turn?')),
-          content: Text(
-            localized(
-              '桌面端正在使用此会话。仅将文字加入下一轮，不会打断或修改当前任务。',
-              'Desktop is using this chat. Queue the text for the next turn without interrupting or changing the current task.',
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(c),
-              child: Text(tr('取消')),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: Text(localized('加入下一轮', 'Queue next turn')),
-            ),
-          ],
-        ),
-      ) ==
-      true;
-
   Future<bool> _confirmFull() async =>
       await showDialog<bool>(
         context: context,
@@ -1545,6 +1508,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     final name = info?['displayName'] ?? s.model ?? tr('默认模型');
     final level = s.effort ?? info?['defaultReasoningEffort'];
     final locked = _composerLocked;
+    final selection = s.sendContext;
     return Padding(
       padding: EdgeInsets.fromLTRB(
         mobile ? 8 : 20,
@@ -1622,6 +1586,20 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (_authorizeFirst && !locked)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 6, 10, 0),
+                    child: Text(
+                      localized(
+                        '请先点盾牌确认完全访问或切换权限。',
+                        'Use the shield to confirm full access or change permissions first.',
+                      ),
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
                 if (attachments.isNotEmpty)
                   attachmentStrip(
                     compact,
@@ -1649,7 +1627,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                     if (mobile || widget.prefs?.submitOnEnter == false) {
                       return KeyEventResult.ignored;
                     }
-                    unawaited(send());
+                    unawaited(send(selection));
                     return KeyEventResult.handled;
                   },
                   child: TextField(
@@ -1700,7 +1678,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                       ),
                     ),
                     icon(
-                      s.access == 'full-access'
+                      s.access == 'full-access' && !s.needsFullConfirmation
                           ? Icons.warning_amber_rounded
                           : Icons.shield_outlined,
                       accessNames[s.access]!,
@@ -1759,8 +1737,41 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                         final hasContent =
                             value.text.trim().isNotEmpty ||
                             attachments.isNotEmpty;
+                        final canSubmit =
+                            !locked && hasContent && !_submissionBlocked;
+                        if (s.externalTurn) {
+                          if (!s.desktopQueueAvailable) {
+                            return icon(
+                              Icons.lock_outline,
+                              tr('其他客户端正在执行此轮'),
+                              null,
+                            );
+                          }
+                          return FilledButton(
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              backgroundColor: colors.onSurface,
+                              foregroundColor: colors.surface,
+                            ),
+                            onPressed: canSubmit
+                                ? () => send(selection, queue: true)
+                                : null,
+                            child: Text(localized('下一轮', 'Queue')),
+                          );
+                        }
                         final stop = s.canStop && (!hasContent || s.compacting);
-                        final enabled = stop || !locked && hasContent;
+                        void submit() {
+                          if (stop) {
+                            if (selection == s.sendContext) {
+                              unawaited(s.guard(s.stop));
+                            }
+                          } else {
+                            unawaited(send(selection));
+                          }
+                        }
+
                         return SizedBox.square(
                           dimension: 36,
                           child: IconButton.filled(
@@ -1776,9 +1787,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                               disabledBackgroundColor: colors.onSurface
                                   .withValues(alpha: .14),
                             ),
-                            onPressed: enabled
-                                ? (stop ? () => s.guard(s.stop) : send)
-                                : null,
+                            onPressed: stop || canSubmit ? submit : null,
                             icon: Icon(
                               stop
                                   ? Icons.stop_rounded
@@ -2004,6 +2013,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                           api: s.api,
                           thread: child!,
                           turns: detail,
+                          detail:
+                              widget.prefs?.conversationDetail ?? 'standard',
+                          english: widget.prefs?.language == 'en',
                           earlier: readerCursor == null
                               ? null
                               : () => refreshChild(earlier: true),
@@ -2230,6 +2242,10 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                 api: s.api,
                                 thread: t,
                                 turns: s.turns,
+                                detail:
+                                    widget.prefs?.conversationDetail ??
+                                    'standard',
+                                english: widget.prefs?.language == 'en',
                                 agents: s.agents,
                                 onAgent: (id) {
                                   final t = s.agents
@@ -2312,28 +2328,28 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                               s.sending) &&
                           !tiny)
                         Padding(
-                          padding: const EdgeInsets.only(left: 16, bottom: 6),
-                          child: Row(
-                            children: [
-                              const SizedBox.square(
-                                dimension: 13,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.5,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                uploading
-                                    ? tr('正在上传')
-                                    : s.retry ??
-                                          (s.compacting
-                                              ? tr('压缩中')
-                                              : s.started
-                                              ? tr('执行中')
-                                              : tr('等待 Codex 开始')),
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                            ],
+                          padding: const EdgeInsetsDirectional.only(
+                            start: 8,
+                            end: 8,
+                            bottom: 6,
+                          ),
+                          child: WorkStatus(
+                            uploading
+                                ? tr('正在上传')
+                                : s.retry ??
+                                      (s.compacting
+                                          ? tr('压缩中')
+                                          : s.started
+                                          ? workLabel(
+                                                  s.turns,
+                                                  s.turn,
+                                                  english:
+                                                      widget.prefs?.language ==
+                                                      'en',
+                                                ) ??
+                                                tr('执行中')
+                                          : tr('等待 Codex 开始')),
+                            animate: s.retry == null && s.pending.isEmpty,
                           ),
                         ),
                       Flexible(

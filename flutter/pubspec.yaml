@@ -1,7 +1,7 @@
 name: codex_webui
 description: Native client for an existing Codex WebUI server.
 publish_to: none
-version: 0.1.0+4
+version: 0.1.0+6
 environment:
   sdk: ^3.10.0
 dependencies:
@@ -27,9 +27,12 @@ dependencies:
     sdk: flutter
   image_picker: ^1.2.4
   cryptography: ^2.9.0
+  video_player: ^2.14.0
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
 flutter:
   uses-material-design: true
+  assets:
+    - assets/diagrams/

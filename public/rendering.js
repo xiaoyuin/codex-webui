@@ -1,14 +1,20 @@
 import { marked } from "marked";
+import { installTranscriptMedia } from './transcript-media.js';
+import { videoReference, videoPreview, videoExtension } from "./video-reference.js";
 import { displayAttachmentText, uploadName } from "./attachments.js";
 import katex from "katex";
 import createDOMPurify from "dompurify";
+
+if (typeof document !== "undefined" && document.body) installTranscriptMedia();
 
 const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[char]));
 
 const stash = (store, html) => {
-  const token = `\u0000CODEX${store.length}\u0000`;
+  // DOM parsers discard NUL. Use an opaque per-render placeholder so the
+  // sanitizer can run before restoring escaped code and local math markup.
+  const token = `\uE000${store.prefix}:${store.length}\uE001`;
   store.push(html);
   return token;
 };
@@ -125,6 +131,11 @@ function renderImages(html, cwd) {
   return html.replace(/<img\b([^>]*)>/gi, (_, attributes) => {
     const source = attributeValue(` ${attributes}`, "src");
     const alt = attributeValue(` ${attributes}`, "alt");
+    if (videoReference(source)) return videoPreview(source, alt, cwd);
+    if (videoExtension(source.split(/[?#]/)[0])) {
+      const caption = escapeHtml(alt || 'Video');
+      return /^https?:\/\//i.test(source) ? `<a href="${escapeHtml(source)}" target="_blank" rel="noopener noreferrer">${caption}</a>` : caption;
+    }
     return renderImagePreview(source, { cwd, title: alt || imageTitle(source) })
       || `<span class="message-image-unavailable">${escapeHtml(alt || "Image unavailable")}</span>`;
   });
@@ -133,6 +144,7 @@ function renderImages(html, cwd) {
 function renderLinks(html, cwd) {
   return html.replace(/<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (match, rawHref, label) => {
     const href = decodeAttribute(rawHref);
+    if (videoReference(href)) return videoPreview(href, decodeAttribute(label.replace(/<[^>]+>/g, "")), cwd);
     const reference = parseFileReference(href);
     if (reference) return renderFileReference(reference, label, cwd);
     if (/^https?:\/\//i.test(href)) {
@@ -144,6 +156,7 @@ function renderLinks(html, cwd) {
 }
 
 function renderFileReference(reference, label, cwd) {
+  if (videoReference(reference.path)) return videoPreview(reference.path, decodeAttribute(label), cwd);
   const suffix = citationSuffix(reference);
   const name = uploadName(reference.path);
   const display = name || reference.path;
@@ -291,8 +304,8 @@ function padCjkEmphasis(source = "") {
 }
 
 function sanitizeHtml(html) {
-  if (typeof window !== "undefined" && globalThis.DOMPurify) {
-    return globalThis.DOMPurify.sanitize(html, { ADD_ATTR: ["target", "rel"], FORBID_TAGS: ["style", "script", "iframe", "object", "embed"] });
+  if (typeof window !== "undefined" && createDOMPurify.isSupported) {
+    return createDOMPurify.sanitize(html, { ADD_ATTR: ["target", "rel"], FORBID_TAGS: ["style", "script", "iframe", "object", "embed", "audio", "video", "source", "track"] });
   }
   return html
     .replace(/<(script|style|iframe|object|embed)\b[\s\S]*?<\/\1>/gi, (value) => escapeHtml(value))
@@ -302,15 +315,21 @@ function sanitizeHtml(html) {
 
 export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
   const protectedBlocks = [];
+  protectedBlocks.prefix = 'C' + crypto.getRandomValues(new Uint32Array(4)).join('x');
   const display = displayAttachmentText(stripAgentInternalMarkup(source), name =>
     stash(protectedBlocks, `📎 ${escapeHtml(name)}`));
   const { text: protectedText } = renderMath(display, protectedBlocks);
   const text = protectCodexFileCitations(padCjkEmphasis(protectedText), cwd, protectedBlocks);
   marked.setOptions({ gfm: true, breaks: true });
   let html = marked.parse(text, { async: false });
+  html = html.replace(/<(?:video|audio|source|track)\b[^>]*>/gi, tag => {
+    const src=attributeValue(tag,'src');
+    return videoReference(src) ? stash(protectedBlocks,videoPreview(src,'',cwd)) : '';
+  }).replace(/<\/(?:video|audio)\s*>/gi,'');
   const localLinks = protectLocalProtocolLinks(html);
   html = localLinks.restore(sanitizeHtml(localLinks.html)).replace(/javascript\s*:/gi, "");
-  html = html.replace(/\u0000CODEX(\d+)\u0000/g, (_, index) => protectedBlocks[Number(index)] || "");
+  const marker = new RegExp(`\uE000${protectedBlocks.prefix}:(\\d+)\uE001`, 'g');
+  html = html.replace(marker, (_, index) => protectedBlocks[Number(index)] || "");
   return stripCjkSentinels(renderLinks(renderImages(html, cwd), cwd));
 }
 

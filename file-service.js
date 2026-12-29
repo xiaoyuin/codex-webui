@@ -2,6 +2,8 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { videoType } from './video-stream.mjs';
+
 export const LOCAL_FILE_MAX_BYTES = 512 * 1024 * 1024;
 
 const inside = (candidate, root) => candidate === root || candidate.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
@@ -37,6 +39,8 @@ export function resolveLocalFile(input, {
   home = process.env.HOME || process.cwd(),
   allowedRoots = [home],
   maxBytes = LOCAL_FILE_MAX_BYTES,
+  unlimitedVideo = false,
+  excludedRoots = [],
 } = {}) {
   const expanded = expandFilePath(input, home);
   const candidate = resolve(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
@@ -46,9 +50,9 @@ export function resolveLocalFile(input, {
   const metadata = lstatSync(candidate);
   if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error("File not found");
   const path = realpathSync(candidate);
-  if (!roots.some(root => inside(path, root))) throw new Error("File is outside allowed roots");
+  if (excludedRoots.some(root => inside(path, root)) || !roots.some(root => inside(path, root))) throw new Error("File is outside allowed roots");
 
   const size = statSync(path).size;
-  if (size > maxBytes) throw new Error("File is too large");
+  if (size > maxBytes && !(unlimitedVideo && videoType(path))) throw new Error("File is too large");
   return { path, size, filename: basename(path) };
 }

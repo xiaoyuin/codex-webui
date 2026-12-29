@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'bridge.dart';
 import 'session.dart';
+import 'video_preview.dart';
 
 String? fileReference(String root, String path) {
   final value = path.trim().replaceFirst(
@@ -18,6 +19,8 @@ String? fileReference(String root, String path) {
       value.contains('\\') ||
       value.contains('\x00') ||
       value.contains('://') ||
+      value.startsWith('//') ||
+      RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(value) ||
       value.split('/').contains('..')) {
     return null;
   }
@@ -56,13 +59,29 @@ Future<void> previewReference(
   Session s,
   String path,
 ) async {
-  final root = s.current?['cwd'] ?? s.project?['path'];
+  final current = s.current;
+  final root = current == null
+      ? (s.project?['path'])
+      : current['projectless'] == true ||
+            current['workspaceKind'] == 'projectless'
+      ? null
+      : current['cwd'];
   final ref = root == null ? null : fileReference(root, path);
   final api = s.api;
   if (ref == null || api is! WebApi) {
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(const SnackBar(content: Text('无法预览项目外的文件')));
+    return;
+  }
+  if (isVideoPath(ref)) {
+    await showVideoPreview(
+      context,
+      label: exportName(ref),
+      source: ref,
+      api: api,
+      cwd: root,
+    );
     return;
   }
   final data = (api as WebApi).download('/api/files/download', {

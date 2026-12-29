@@ -42,7 +42,8 @@ class _CjkBold extends md.InlineSyntax {
 }
 
 class _Markdown extends StatefulWidget {
-  const _Markdown(this.source, this.photo, this.onFile);
+  const _Markdown(this.source, this.photo, this.onFile, this.chat);
+  final Transcript chat;
   final ValueChanged<String>? onFile;
   final String source;
   final Widget Function(String, String) photo;
@@ -92,11 +93,21 @@ class _MarkdownState extends State<_Markdown> {
         final lang = code is md.Element
             ? code.attributes['class']?.replaceFirst('language-', '') ?? ''
             : '';
-        return _Panel(
-          title: lang.isEmpty ? '代码' : lang,
+        final source = n.textContent.replaceFirst(RegExp(r'\n$'), '');
+        final kind = diagramKind(lang, source);
+        final panel = _Panel(
+          title: lang.isEmpty ? (widget.chat.english ? 'Code' : '代码') : lang,
+          english: widget.chat.english,
           language: lang,
-          source: n.textContent.replaceFirst(RegExp(r'\n$'), ''),
+          source: source,
           code: true,
+        );
+        if (kind == null) return panel;
+        return Diagram(
+          kind: kind,
+          source: source,
+          fallback: panel,
+          english: widget.chat.english,
         );
       case 'hr':
         return const Divider();
@@ -202,6 +213,31 @@ class _MarkdownState extends State<_Markdown> {
   InlineSpan span(md.Node n) {
     if (n is! md.Element) return TextSpan(text: n.textContent);
     final tag = n.tag;
+    if (tag == 'a' || tag == 'img') {
+      final href = n.attributes['href'] ?? n.attributes['src'] ?? '';
+      final source =
+          n.attributes['path'] ?? _filePath(href) ?? _webUri(href)?.toString();
+      if (source != null && isVideoPath(source)) {
+        final title = tag == 'img' ? n.attributes['alt'] ?? '' : n.textContent;
+        final name = source.split('?').first.split('/').last;
+        final thread = widget.chat.thread;
+        final projectless =
+            thread['projectless'] == true ||
+            thread['workspaceKind'] == 'projectless';
+        final cwd = projectless
+            ? null
+            : thread['cwd'] ?? thread['sidebarProject']?['path'];
+        return WidgetSpan(
+          alignment: PlaceholderAlignment.middle,
+          child: VideoLink(
+            label: title.isEmpty || title == href ? name : title,
+            source: source,
+            api: widget.chat.api,
+            cwd: cwd is String ? cwd : null,
+          ),
+        );
+      }
+    }
     if (tag == 'a') {
       final href = n.attributes['href'] ?? '';
       final local = n.attributes['path'] ?? _filePath(href);

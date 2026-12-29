@@ -9,6 +9,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'bridge.dart';
 import 'session.dart';
 import 'upload_reference.dart';
+import 'video_preview.dart';
+import 'diagram.dart';
 
 part 'transcript/agents.dart';
 part 'transcript/links.dart';
@@ -91,11 +93,15 @@ class Transcript extends StatelessWidget {
     this.onAgent,
     this.onFile,
     this.agents = const [],
+    this.detail = 'standard',
+    this.english = false,
     this.onQuote,
   });
   final void Function(String id)? onAgent;
   final void Function(String path)? onFile;
   final List<Obj> agents;
+  final String detail;
+  final bool english;
   final void Function(String text)? onQuote;
   final Channel api;
   final Obj thread;
@@ -115,10 +121,11 @@ class Transcript extends StatelessWidget {
         value,
         (path, alt) => _picture(this, item, path, alt),
         onFile,
+        this,
       );
     }
 
-    Widget item(Obj i) {
+    Widget item(Obj i, bool generating) {
       final type = i['type'];
       if (type == 'userMessage') {
         return Align(
@@ -151,11 +158,11 @@ class Transcript extends StatelessWidget {
             children: [
               if (value.isNotEmpty) text(value, i),
               ..._gallery(this, i, exclude: value),
-              if (value.isNotEmpty && i['phase'] != 'commentary')
+              if (!generating && value.isNotEmpty && i['phase'] != 'commentary')
                 Row(
                   children: [
                     IconButton(
-                      tooltip: '复制消息',
+                      tooltip: english ? 'Copy message' : '复制消息',
                       icon: const Icon(Icons.copy_outlined, size: 16),
                       visualDensity: VisualDensity.compact,
                       onPressed: () =>
@@ -163,7 +170,7 @@ class Transcript extends StatelessWidget {
                     ),
                     if (onQuote != null)
                       IconButton(
-                        tooltip: '引用',
+                        tooltip: english ? 'Quote' : '引用',
                         icon: const Icon(Icons.format_quote, size: 18),
                         visualDensity: VisualDensity.compact,
                         onPressed: () => onQuote!(value),
@@ -197,14 +204,20 @@ class Transcript extends StatelessWidget {
     List<Widget> timeline(Obj t, int index) {
       final key = (thread['id'], t['id'] ?? index);
       final items = _turnItems(t);
+      final generating = status(t) == 'inProgress' || status(t) == 'running';
       final workers = _workers(items, thread['id']);
       final stream = <Widget>[], answers = <Widget>[];
       var batch = <_Activity>[], hasActivity = false, shownAgents = false;
       void flush() {
         if (batch.isEmpty) return;
+        // A compact run starts after a message, worker group or image (or
+        // at turn start). Its first visible thought can disappear mid-turn.
+        final anchor = detail == 'compact' && !batch.first.single
+            ? stream.lastOrNull?.key
+            : batch.first.id;
         stream.add(
           _Activities(
-            key: PageStorageKey((key, batch.first.id)),
+            key: PageStorageKey((key, anchor)),
             events: batch,
             chat: this,
             markdown: text,
@@ -236,7 +249,10 @@ class Transcript extends StatelessWidget {
           batch.add(e);
           if (e.single) flush();
         } else {
-          final row = KeyedSubtree(key: ValueKey(i['id'] ?? n), child: item(i));
+          final row = KeyedSubtree(
+            key: ValueKey(i['id'] ?? n),
+            child: item(i, generating),
+          );
           if (i['type'] == 'agentMessage' && i['phase'] != 'commentary') {
             answers.add(row);
           } else {
@@ -246,12 +262,12 @@ class Transcript extends StatelessWidget {
         }
       }
       flush();
-      if (hasActivity && answers.isNotEmpty) {
+      if (!generating && hasActivity && answers.isNotEmpty) {
         stream.add(
           Row(
             children: [
               Text(
-                _worked(t),
+                english ? _worked(t).replaceFirst('已工作', 'Worked') : _worked(t),
                 style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
               ),
               const SizedBox(width: 10),
@@ -279,7 +295,10 @@ class Transcript extends StatelessWidget {
         findChildIndexCallback: (key) => indices[key],
         itemBuilder: (_, index) {
           if (index == turns.length) {
-            return TextButton(onPressed: earlier, child: const Text('加载更早的消息'));
+            return TextButton(
+              onPressed: earlier,
+              child: Text(english ? 'Load earlier messages' : '加载更早的消息'),
+            );
           }
           final i = turns.length - 1 - index;
           final t = turns[i];
@@ -297,14 +316,16 @@ class Transcript extends StatelessWidget {
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 12),
                       child: Text(
-                        '本轮失败：${_error(reason)}',
+                        english
+                            ? 'Turn failed: ${_error(reason)}'
+                            : '本轮失败：${_error(reason)}',
                         style: TextStyle(color: colors.error),
                       ),
                     ),
                   if (status(t) == 'interrupted')
-                    const Text(
-                      '已停止',
-                      style: TextStyle(color: Colors.grey, fontSize: 12),
+                    Text(
+                      english ? 'Stopped' : '已停止',
+                      style: const TextStyle(color: Colors.grey, fontSize: 12),
                     ),
                 ],
               ),
@@ -350,20 +371,20 @@ class _SelectionState extends State<_Selection> {
 }
 
 // Build large outputs only on demand. PageStorage keeps user choices while
-// ListView recycles offscreen turns. Defaults can change as streaming finishes.
+// ListView recycles offscreen turns. A status update must not toggle a choice.
 class _Fold extends StatefulWidget {
   const _Fold({
     required super.key,
     required this.label,
     required this.icon,
     required this.body,
-    this.open = false,
+    this.singleLine = false,
     this.color,
   });
   final String label;
   final IconData icon;
   final Widget Function() body;
-  final bool open;
+  final bool singleLine;
   final Color? color;
   @override
   State<_Fold> createState() => _FoldState();
@@ -382,7 +403,7 @@ class _FoldState extends State<_Fold> {
 
   @override
   Widget build(BuildContext context) {
-    final open = choice ?? widget.open;
+    final open = choice ?? false;
     final color =
         widget.color ?? Theme.of(context).colorScheme.onSurfaceVariant;
     return Column(
@@ -408,7 +429,7 @@ class _FoldState extends State<_Fold> {
                   Expanded(
                     child: Text(
                       widget.label,
-                      maxLines: 2,
+                      maxLines: widget.singleLine ? 1 : 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 13, color: color),
                     ),

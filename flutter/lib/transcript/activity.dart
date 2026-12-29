@@ -59,11 +59,25 @@ const _icons = {
   'imageView': Icons.image_outlined,
 };
 
-// Only summarize unambiguous read-only commands. Anything compound, failed,
-// or potentially mutating keeps its full terminal details.
-(String, String, IconData)? _exploration(String command, bool active) {
+// Classify the action independently of its result: a failed search stays in
+// the same run, but its terminal output is available for diagnosis.
+(String, String?, IconData)? _exploration(Obj item) {
+  final command = _command(item);
   if (command.length > 1024 || command.contains(RegExp(r'[;<>|&`$()\n]'))) {
     return null;
+  }
+  final actions = rows(item['commandActions']);
+  if (actions.length == 1) {
+    final action = actions.first;
+    final path = action['path'];
+    switch (action['type']) {
+      case 'read':
+        return ('read', action['name'] ?? path, Icons.description_outlined);
+      case 'search':
+        return ('search', action['query'] ?? path, Icons.search);
+      case 'listFiles':
+        return ('list', path, Icons.list);
+    }
   }
   final words = command.trim().split(RegExp(r'\s+'));
   final tool = words.first.split('/').last;
@@ -77,18 +91,16 @@ const _icons = {
     return null;
   }
   return switch (tool) {
-    'cat' || 'head' || 'tail' || 'bat' || 'less' => (
-      active ? '正在读取' : '已读取',
-      args.lastOrNull ?? '文件',
-      Icons.description_outlined,
-    ),
+    'cat' ||
+    'head' ||
+    'tail' ||
+    'bat' ||
+    'less' => ('read', args.lastOrNull, Icons.description_outlined),
     'rg' ||
     'grep' ||
     'ag' ||
-    'ack' => (active ? '正在搜索' : '已搜索', args.firstOrNull ?? '文件', Icons.search),
-    'ls' ||
-    'fd' ||
-    'find' => (active ? '正在列出' : '已列出', args.firstOrNull ?? '文件', Icons.list),
+    'ack' => ('search', args.firstOrNull, Icons.search),
+    'ls' || 'fd' || 'find' => ('list', args.firstOrNull, Icons.list),
     _ => null,
   };
 }
@@ -99,7 +111,7 @@ class _Activity {
   final int index;
   String get type => item['type'];
   dynamic get id => item['id'] ?? item['callId'] ?? item['requestId'] ?? index;
-  bool get single => type == 'reasoning' || type == 'imageView';
+  bool get single => type == 'imageView';
   bool get active =>
       const ['inProgress', 'running', 'pendingInit'].contains(status(item));
   bool get stopped =>
@@ -114,33 +126,64 @@ class _Activity {
           item['error'] != null ||
           item['success'] == false ||
           exit is num && exit != 0);
-  late final exploration = type == 'commandExecution' && !failed && !stopped
-      ? _exploration(_command(item), active)
+  late final exploration = type == 'commandExecution'
+      ? _exploration(item)
       : null;
-  String get label {
-    if (exploration != null) return '${exploration!.$1}  ${exploration!.$2}';
+  dynamic get query {
+    final action = item['action'];
+    return item['query'] ??
+        (action is Map
+            ? action['query'] ?? action['queries'] ?? action['url']
+            : null);
+  }
+
+  bool get metadataOnly => exploration != null && !failed && !stopped;
+  String get kind => exploration?.$1 ?? (type == 'webSearch' ? 'search' : type);
+  Object get family => switch (kind) {
+    'read' || 'search' || 'list' => 'exploration',
+    'mcpToolCall' || 'dynamicToolCall' => (type, item['server'], item['tool']),
+    'reasoning' || 'plan' => (type, id),
+    _ => type,
+  };
+
+  String label(bool en) {
+    if (metadataOnly) {
+      final verb = switch (kind) {
+        'read' =>
+          en ? (active ? 'Reading' : 'Read') : (active ? '正在读取' : '已读取'),
+        'search' =>
+          en ? (active ? 'Searching' : 'Searched') : (active ? '正在搜索' : '已搜索'),
+        _ => en ? (active ? 'Listing' : 'Listed') : (active ? '正在列出' : '已列出'),
+      };
+      return '$verb  ${exploration!.$2 ?? (en ? 'files' : '文件')}';
+    }
     final name = switch (type) {
-      'commandExecution' => '终端',
-      'fileChange' => '文件修改',
-      'reasoning' => '思考',
-      'plan' => '计划',
-      'webSearch' => '搜索',
-      'imageView' => '查看图片',
-      _ => '工具',
+      'commandExecution' => en ? 'Terminal' : '终端',
+      'fileChange' => en ? 'File changes' : '文件修改',
+      'reasoning' => en ? 'Thinking' : '思考',
+      'plan' => en ? 'Plan' : '计划',
+      'webSearch' => en ? 'Search' : '搜索',
+      'imageView' => en ? 'View image' : '查看图片',
+      _ => en ? 'Tool' : '工具',
     };
     final detail = switch (type) {
       'commandExecution' => _command(item),
       'fileChange' => rows(
         item['changes'],
       ).map((c) => c['path'] ?? c['filePath']).whereType<String>().join(', '),
-      'webSearch' => item['query'],
+      'webSearch' => query is List ? (query as List).firstOrNull : query,
       'mcpToolCall' ||
       'dynamicToolCall' => [?item['server'], ?item['tool']].join(' · '),
       _ => null,
     };
     return [
       name,
-      if (stopped) '已停止' else if (failed) '失败' else if (active) '进行中',
+      if (stopped)
+        en ? 'Stopped' : '已停止'
+      else if (failed)
+        en ? 'Failed' : '失败'
+      else if (active)
+        en ? 'Running' : '进行中',
       if (detail != null && detail != '') _brief(detail),
     ].join('  ');
   }
@@ -156,74 +199,140 @@ class _Activities extends StatelessWidget {
   final List<_Activity> events;
   final Transcript chat;
   final Widget Function(String, Obj) markdown;
+  bool get en => chat.english;
+  // Individual choices follow the item across batches in the same turn.
+  Object? get scope => switch (key) {
+    PageStorageKey(value: (final turn, _)) => turn,
+    _ => key,
+  };
+
+  Iterable<List<_Activity>> runs() sync* {
+    if (chat.detail == 'compact') {
+      yield events;
+      return;
+    }
+    var start = 0;
+    for (var i = 1; i < events.length; i++) {
+      if (chat.detail == 'detailed' ||
+          events[i].family != events[start].family) {
+        yield events.sublist(start, i);
+        start = i;
+      }
+    }
+    yield events.sublist(start);
+  }
+
+  String summary(List<_Activity> run, int failed, bool active) {
+    final counts = <String, int>{};
+    for (final e in run) {
+      counts[e.kind] = (counts[e.kind] ?? 0) + 1;
+    }
+    String count(String kind, int n) {
+      final (zh, singular, plural) = switch (kind) {
+        'read' => ('次读取', 'read', 'reads'),
+        'search' => ('次搜索', 'search', 'searches'),
+        'list' => ('次列出', 'listing', 'listings'),
+        'commandExecution' => ('条命令', 'command', 'commands'),
+        'fileChange' => ('次文件修改', 'file change', 'file changes'),
+        'reasoning' => ('次思考', 'thought', 'thoughts'),
+        'plan' => ('项计划', 'plan', 'plans'),
+        'all' => ('项活动', 'activity', 'activities'),
+        _ => ('次调用', 'call', 'calls'),
+      };
+      return '$n ${en ? (n == 1 ? singular : plural) : zh}';
+    }
+
+    return [
+      if (chat.detail == 'compact') count('all', run.length),
+      if (failed > 0) en ? '$failed failed' : '$failed 失败',
+      if (active) en ? 'Running' : '进行中',
+      for (final entry in counts.entries) count(entry.key, entry.value),
+      if (chat.detail != 'compact' && run.first.item['tool'] is String)
+        _brief(run.first.item['tool']),
+    ].join(' · ');
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    Widget row(_Activity e) => e.exploration != null
-        ? Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: Row(
-              children: [
-                Icon(
-                  e.exploration!.$3,
-                  size: 17,
-                  color: colors.onSurfaceVariant,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    e.label,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: e.active
-                          ? colors.primary
-                          : colors.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          )
-        : _Fold(
-            key: ValueKey(('activity', key, e.id)),
-            icon: e.failed ? Icons.error_outline : _icons[e.type]!,
-            label: e.label,
-            color: e.failed
-                ? colors.error
-                : e.active
-                ? colors.primary
-                : null,
-            open: e.type == 'imageView' || e.type == 'reasoning' && e.active,
-            body: () => details(e, colors),
-          );
-    if (events.length == 1) return row(events.first);
-    final active = events.where((e) => e.active).lastOrNull;
-    final failed = events.where((e) => e.failed).length;
-    final label = [
-      '${events.length} 项活动',
-      if (active != null)
-        active.label
-      else
-        ...events.map((e) => e.label.split('  ').first).toSet(),
-      if (failed > 0) '$failed 失败',
-    ].join(' · ');
-    return _Fold(
-      key: ValueKey(('group', key)),
-      label: label,
-      icon: Icons.account_tree_outlined,
-      open: active != null,
-      body: () => Padding(
-        padding: const EdgeInsetsDirectional.only(start: 12),
-        child: Column(children: events.map(row).toList()),
-      ),
+    Key itemKey(_Activity e) => ValueKey(('activity', scope, e.id));
+    Widget row(_Activity e) => _Fold(
+      key: itemKey(e),
+      icon: e.failed
+          ? Icons.error_outline
+          : e.exploration?.$3 ?? _icons[e.type]!,
+      label: e.label(en),
+      color: e.failed
+          ? colors.error
+          : e.active
+          ? colors.primary
+          : null,
+      singleLine: true,
+      body: () => details(e, colors),
+    );
+    Widget group(List<_Activity> run) {
+      if (run.first.single || chat.detail != 'compact' && run.length == 1) {
+        return row(run.first);
+      }
+      final groupKey = chat.detail == 'compact'
+          ? ValueKey(('compact', key))
+          : ValueKey(('group', scope, run.first.id));
+      final storage = PageStorage.maybeOf(context);
+      // On promotion, inherit an explicitly opened first item once. From
+      // then on the group and each of its children have independent choices.
+      if (storage != null &&
+          storage.readState(context, identifier: groupKey) == null &&
+          storage.readState(context, identifier: itemKey(run.first)) == true) {
+        storage.writeState(context, true, identifier: groupKey);
+      }
+      final failed = run.where((e) => e.failed).length;
+      final active = run.any((e) => e.active);
+      return _Fold(
+        key: groupKey,
+        label: summary(run, failed, active),
+        icon: failed > 0 ? Icons.error_outline : Icons.account_tree_outlined,
+        color: failed > 0
+            ? colors.error
+            : active
+            ? colors.primary
+            : null,
+        singleLine: true,
+        body: () => Padding(
+          padding: const EdgeInsetsDirectional.only(start: 12),
+          child: Column(children: run.map(row).toList()),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        for (final run in runs())
+          KeyedSubtree(key: ValueKey(run.first.id), child: group(run)),
+      ],
     );
   }
 
   Widget details(_Activity e, ColorScheme colors) {
     final i = e.item;
-    final output = e.type == 'reasoning' ? _reasoning(i) : _output(i);
+    Key panelKey(String field) => ValueKey(('panel', scope, e.id, field));
+    String terminal() {
+      final command = _command(i);
+      if (e.metadataOnly) {
+        final actions = rows(i['commandActions']);
+        return [
+          if (command.isNotEmpty) '\$ $command',
+          for (final action in actions)
+            for (final field in ['path', 'query', 'name'])
+              if (action[field] is String && !command.contains(action[field]))
+                action[field],
+        ].join('\n');
+      }
+      final output = _output(i);
+      final empty = en ? 'No output' : '没有输出';
+      return '\$ $command\n${output.isEmpty && !e.active ? empty : output}';
+    }
+
+    late final output = e.type == 'reasoning' ? _reasoning(i) : _output(i);
     final changes = rows(i['changes']);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -234,35 +343,57 @@ class _Activities extends StatelessWidget {
             ..._gallery(chat, i)
           else if (e.type == 'commandExecution') ...[
             _Panel(
-              title: '终端',
-              source:
-                  '\$ ${_command(i)}\n${output.isEmpty && !e.active ? '没有输出' : output}',
+              key: panelKey('command'),
+              english: en,
+              title: en ? 'Terminal' : '终端',
+              source: terminal(),
             ),
             if (!e.active)
               Text(
                 e.stopped
-                    ? '已停止'
+                    ? (en ? 'Stopped' : '已停止')
                     : e.failed
                     ? e.exit == null
-                          ? '失败'
-                          : '退出码 ${e.exit}'
-                    : '成功',
+                          ? (en ? 'Failed' : '失败')
+                          : (en ? 'Exit code ${e.exit}' : '退出码 ${e.exit}')
+                    : (en ? 'Succeeded' : '成功'),
                 style: TextStyle(
                   fontSize: 12,
                   color: e.failed ? colors.error : colors.onSurfaceVariant,
                 ),
               ),
           ] else if (e.type == 'fileChange' && changes.isNotEmpty) ...[
-            for (final change in changes) _Diff(change, chat.onFile),
+            for (final change in changes) _Diff(change, chat.onFile, en),
           ] else if (e.type == 'plan' || e.type == 'reasoning')
             markdown(output, i)
           else ...[
+            if (e.type == 'webSearch' && e.query != null)
+              _Panel(
+                key: panelKey('query'),
+                english: en,
+                title: en ? 'Query' : '搜索',
+                source: _string(e.query),
+              ),
             if (i['arguments'] != null)
-              _Panel(title: '参数', source: _string(i['arguments'])),
+              _Panel(
+                key: panelKey('arguments'),
+                english: en,
+                title: en ? 'Arguments' : '参数',
+                source: _string(i['arguments']),
+              ),
             if (output.isNotEmpty)
-              _Panel(title: '输出', source: output)
-            else if (i['error'] == null)
-              Text(e.active ? '等待输出…' : '没有输出'),
+              _Panel(
+                key: panelKey('output'),
+                english: en,
+                title: en ? 'Output' : '输出',
+                source: output,
+              )
+            else if (i['error'] == null && e.type != 'webSearch')
+              Text(
+                e.active
+                    ? (en ? 'Waiting for output…' : '等待输出…')
+                    : (en ? 'No output' : '没有输出'),
+              ),
           ],
           if (i['error'] != null)
             Text(_error(i['error']), style: TextStyle(color: colors.error)),
@@ -273,7 +404,8 @@ class _Activities extends StatelessWidget {
 }
 
 class _Diff extends StatelessWidget {
-  const _Diff(this.change, this.onFile);
+  const _Diff(this.change, this.onFile, this.english);
+  final bool english;
   final Obj change;
   final ValueChanged<String>? onFile;
   @override
@@ -294,7 +426,12 @@ class _Diff extends StatelessWidget {
               child: Text(path),
             ),
           ),
-        _Panel(title: '$type', source: '$diff', language: 'diff'),
+        _Panel(
+          title: '$type',
+          source: '$diff',
+          language: 'diff',
+          english: english,
+        ),
       ],
     );
   }
@@ -302,13 +439,15 @@ class _Diff extends StatelessWidget {
 
 class _Panel extends StatefulWidget {
   const _Panel({
+    super.key,
     required this.source,
     required this.title,
     this.language = '',
     this.code = false,
+    this.english = false,
   });
   final String source, title, language;
-  final bool code;
+  final bool code, english;
   @override
   State<_Panel> createState() => _PanelState();
 }
@@ -321,6 +460,13 @@ class _PanelState extends State<_Panel> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     formatted = null;
+    if (widget.key != null) {
+      expanded =
+          PageStorage.maybeOf(
+            context,
+          )?.readState(context, identifier: widget.key) ==
+          true;
+    }
   }
 
   @override
@@ -328,7 +474,7 @@ class _PanelState extends State<_Panel> {
     super.didUpdateWidget(old);
     if (old.source != widget.source || old.language != widget.language) {
       formatted = null;
-      expanded = false;
+      if (widget.key == null) expanded = false;
     }
   }
 
@@ -412,7 +558,9 @@ class _PanelState extends State<_Panel> {
                 ),
               ),
               IconButton(
-                tooltip: widget.code ? '复制代码' : '复制输出',
+                tooltip: widget.english
+                    ? (widget.code ? 'Copy code' : 'Copy output')
+                    : (widget.code ? '复制代码' : '复制输出'),
                 visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.copy_outlined, size: 16),
                 onPressed: () =>
@@ -427,8 +575,13 @@ class _PanelState extends State<_Panel> {
                 onPressed: () => setState(() {
                   expanded = true;
                   formatted = null;
+                  if (widget.key != null) {
+                    PageStorage.maybeOf(
+                      context,
+                    )?.writeState(context, true, identifier: widget.key);
+                  }
                 }),
-                child: const Text('显示全部'),
+                child: Text(widget.english ? 'Show all' : '显示全部'),
               ),
             ),
           SingleChildScrollView(

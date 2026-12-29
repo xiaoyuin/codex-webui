@@ -1,0 +1,27 @@
+.diagram-card,.chat-video{color:var(--app-text);background:var(--app-main);border:1px solid var(--app-border);border-radius:14px;max-width:100%;box-sizing:border-box}
+.diagram-stage{position:fixed;top:0;left:-20000px;width:880px;visibility:hidden;pointer-events:none}
+.diagram-card{margin:12px 0;padding:8px 12px 14px;overflow:hidden}
+.diagram-card pre{margin:0!important}.diagram-card [hidden]{display:none!important}
+.diagram-card .diagram-image:not([hidden]){display:block;max-width:100%;max-height:310px;width:auto;object-fit:contain;margin:6px auto;cursor:zoom-in}
+.media-head{display:flex;align-items:center;gap:5px;min-height:38px;color:var(--app-text-secondary);font-size:12px}
+.media-head strong{margin-inline-end:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550}
+.media-action{border:0;background:transparent;padding:6px 9px;min-height:34px;border-radius:8px;color:inherit;cursor:pointer;font:inherit}
+.media-action:hover,.chat-video:hover{background:color-mix(in srgb,currentColor 7%,transparent)}
+.chat-video{padding:10px 14px;display:inline-flex;align-items:center;gap:10px;cursor:pointer;text-align:start;vertical-align:middle;min-height:44px;font:inherit;font-size:14px}
+.chat-video span:last-child{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.chat-video small{display:block;font-size:11px;color:var(--app-text-secondary)}
+.diagram-viewer{width:min(1080px,96vw);height:min(92dvh,880px);background:var(--app-main);color:var(--app-text);padding:0;border:1px solid var(--app-border);border-radius:16px;overflow:hidden;margin:auto;max-width:none;max-height:none}
+.chat-player::backdrop,.diagram-viewer::backdrop{background:#000b}
+:is(.diagram-viewer) .media-head{padding:4px 12px 4px 16px;font-size:14px;height:48px;box-sizing:border-box}
+:is(.diagram-viewer) button{font-size:21px;min-width:40px;min-height:40px}
+.media-body{width:100%;height:calc(100% - 48px);overflow:auto;overscroll-behavior:contain}
+.diagram-viewer img{display:block;max-width:none;max-height:none;width:100%;height:100%;object-fit:contain}
+#videoPanel:not([hidden]){display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;background:var(--app-panel)}
+#videoPanel .media-head{padding:4px 10px 4px 14px;flex:none}
+#videoPanel .media-head strong{min-width:0;color:var(--app-text)}
+#videoPanel .media-action{flex:none;text-decoration:none;color:var(--app-text)}
+#videoPanel .media-body{aspect-ratio:16/9;height:auto;max-height:100%;min-height:0;flex:0 1 auto;position:relative;background:#000;color:white;overflow:hidden}
+#videoPanel video{display:block;width:100%;height:100%;object-fit:contain}
+#videoPanel video[hidden]{display:none}
+#videoPanel [role=status]{position:absolute;top:46%;width:100%;text-align:center;pointer-events:none;font-size:13px}
+#sidePanel:has(#videoPanel:not([hidden])) .side-panel-tabs{overflow-x:auto;scrollbar-width:none}
+#sidePanel:has(#videoPanel:not([hidden])) .side-panel-tab{flex-shrink:0}

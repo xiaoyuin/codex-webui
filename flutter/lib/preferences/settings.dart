@@ -11,7 +11,7 @@ enum _Page {
     '外观',
     'Appearance',
     Icons.contrast,
-    '主题 字号 语言 theme font language',
+    '主题 字号 语言 对话详情 theme font language conversation detail',
   ),
   config(
     '配置',
@@ -403,6 +403,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ThemeMode.light: t('浅色', 'Light'),
             ThemeMode.dark: t('深色', 'Dark'),
           }, prefs.setThemeMode),
+          _heading(t('对话详情', 'Conversation detail')),
+          _options(prefs.conversationDetail, {
+            'compact': t('简洁', 'Compact'),
+            'standard': t('标准', 'Standard'),
+            'detailed': t('详细', 'Detailed'),
+          }, prefs.setConversationDetail),
           ..._language,
           _heading('${t('字号', 'Font size')} · ${prefs.fontSize.round()}'),
           Slider(
@@ -541,7 +547,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _info(t('工作树行为', 'Worktree behavior'), t('默认', 'Default')),
         ]);
       case _Page.archived:
-        return [_Archive(key: ObjectKey(s), session: s, t: t)];
+        return [_Archive(key: ObjectKey(s), session: s, t: t, prefs: prefs)];
     }
   }
 }

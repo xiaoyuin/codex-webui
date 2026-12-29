@@ -43,6 +43,21 @@ class Preferences extends ChangeNotifier with WidgetsBindingObserver {
     return value is num && value.isFinite ? value.clamp(12, 24).toDouble() : 15;
   }
 
+  static const _detailLevels = {'compact', 'standard', 'detailed'};
+  String get conversationDetail {
+    final saved = _read('conversationDetail');
+    return saved is String && _detailLevels.contains(saved)
+        ? saved
+        : 'standard';
+  }
+
+  Future<void> setConversationDetail(String level) {
+    if (!_detailLevels.contains(level)) {
+      throw ArgumentError.value(level, 'conversationDetail');
+    }
+    return _set('conversationDetail', level);
+  }
+
   bool get notifications => _read('notifications') != false;
   bool get submitOnEnter => _read('submitOnEnter') != false;
   bool get showFullAccess => _read('showFullAccess') != false;

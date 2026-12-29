@@ -2,8 +2,14 @@ part of '../preferences.dart';
 
 /// Keep archive browsing independent of the active chat and its draft.
 class _Archive extends StatefulWidget {
-  const _Archive({super.key, required this.session, required this.t});
+  const _Archive({
+    super.key,
+    required this.session,
+    required this.prefs,
+    required this.t,
+  });
   final Session session;
+  final Preferences prefs;
   final _Translate t;
   @override
   State<_Archive> createState() => _ArchiveState();
@@ -65,6 +71,7 @@ class _ArchiveState extends State<_Archive> {
                           builder: (_) => _ArchivedChat(
                             session: widget.session,
                             thread: row,
+                            prefs: widget.prefs,
                             t: t,
                           ),
                         ),
@@ -80,10 +87,12 @@ class _ArchiveState extends State<_Archive> {
 class _ArchivedChat extends StatefulWidget {
   const _ArchivedChat({
     required this.session,
+    required this.prefs,
     required this.thread,
     required this.t,
   });
   final Session session;
+  final Preferences prefs;
   final Obj thread;
   final _Translate t;
   @override
@@ -141,6 +150,8 @@ class _ArchivedChatState extends State<_ArchivedChat> {
             child: Transcript(
               api: widget.session.api,
               thread: widget.thread,
+              detail: widget.prefs.conversationDetail,
+              english: widget.prefs.language == 'en',
               turns: turns,
               earlier: cursor == null || busy || failed ? null : _load,
             ),

@@ -151,6 +151,7 @@ __STYLES__
       <div class="side-panel-tabs" role="tablist" aria-label="Task side panel">
         <button class="side-panel-tab active" id="newTab" type="button" role="tab" aria-selected="true" data-side-panel-tab="launcher">New tab</button>
         <button class="side-panel-tab" id="reviewTab" type="button" role="tab" aria-selected="false" data-side-panel-tab="review" hidden>Review <span id="changeCount">0</span></button>
+        <button class="side-panel-tab" id="videoTab" type="button" role="tab" aria-selected="false" data-side-panel-tab="video" hidden>Video</button>
         <button class="side-panel-tab" id="utilityTab" type="button" role="tab" aria-selected="false" data-side-panel-tab="utility" hidden></button>
       </div>
       <div class="side-panel-tools">
@@ -159,6 +160,7 @@ __STYLES__
       </div>
     </div>
     <span class="sr-only" id="sidePanelTitle">New tab</span>
+    <section id="videoPanel" role="tabpanel" aria-labelledby="videoTab" hidden></section>
     <section class="side-panel-launcher" id="sidePanelLauncher" role="tabpanel">
       <div class="side-panel-launcher-list">
         <button class="side-panel-launcher-action" type="button" data-side-panel-action="review"><span class="icon-slot" data-icon="fileDiff"></span><span>Review</span></button>
@@ -286,6 +288,7 @@ __STYLES__
         </label>
         <div class="settings-section-title settings-section-spaced">Appearance</div>
         <label class="settings-row settings-select-row"><span><strong>Language</strong><small>Interface language</small></span><select class="settings-select" id="languageSelect"><option value="system">System default</option><option value="zh-CN">简体中文</option><option value="en">English</option></select></label>
+        <label class="settings-row settings-select-row"><span><strong>Work detail</strong><small>How tool activity appears in chats</small></span><select class="settings-select" id="workDetailSelect"><option value="compact">Compact</option><option value="standard" selected>Standard</option><option value="detailed">Detailed</option></select></label>
       </section>
       <section class="settings-page" data-settings-content="profile" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Profile</h1></header><div class="settings-account-identity"><span class="account-avatar account-initials" id="settingsAccountAvatar">?</span><span><strong id="settingsAccountName">Settings</strong><small id="settingsAccountMeta"></small></span></div></section>
       <section class="settings-page" data-settings-content="keyboard-shortcuts" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Keyboard shortcuts</h1></header><div class="shortcut-row"><span>New chat</span><kbd>⌘ K</kbd></div><div class="shortcut-row"><span>Toggle bottom panel</span><kbd>⌘ J</kbd></div></section>

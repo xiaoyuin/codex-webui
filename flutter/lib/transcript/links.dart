@@ -1,7 +1,7 @@
 part of '../transcript.dart';
 
 final _extension = RegExp(
-  r'(?:\.(?:avif|bmp|gif|jpe?g|png|webp|md|markdown|txt|log(?:\.\d+)?|csv|tsv|jsonl?|ya?ml|toml|ini|xml|html?|css|scss|[cm]?js|tsx?|jsx|dart|py|rb|go|rs|java|kt|c|cpp|h|hpp|sh|bash|zsh|sql|diff|patch)|(?:^|/)(?:Dockerfile|Makefile))$',
+  r'(?:\.(?:avif|bmp|gif|jpe?g|png|webp|mp4|mov|m4v|webm|md|markdown|txt|log(?:\.\d+)?|csv|tsv|jsonl?|ya?ml|toml|ini|xml|html?|css|scss|[cm]?js|tsx?|jsx|dart|py|rb|go|rs|java|kt|c|cpp|h|hpp|sh|bash|zsh|sql|diff|patch)|(?:^|/)(?:Dockerfile|Makefile))$',
   caseSensitive: false,
 );
 String? _filePath(String href, {bool encoded = true}) {

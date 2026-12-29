@@ -1232,7 +1232,22 @@ class Session extends ChangeNotifier {
             'accessMode': mode,
           });
         } catch (e) {
-          if (offer == null || !_activeWriter(e)) rethrow;
+          if (!_activeWriter(e)) rethrow;
+          // A failed normal send never implies permission to queue. Keep the
+          // draft and let the user choose the now-visible next-turn action.
+          if (confirmQueue == null &&
+              desktopQueueAvailable &&
+              !hasAttachments &&
+              queueText(text) &&
+              selection == sendContext &&
+              stamp == _page &&
+              !offline &&
+              !_disposed) {
+            current = {...current!, 'webExternalActive': true};
+            emit();
+            return SendResult.cancelled;
+          }
+          if (offer == null) rethrow;
           return await _queueNext(key, text, selection, offer);
         }
       }
@@ -1693,20 +1708,35 @@ class Session extends ChangeNotifier {
     final itemId = item?['id'] ?? p['itemId'];
     if (itemId != null) {
       final i = items.indexWhere((v) => v['id'] == itemId);
-      final Obj next = incrementalItems.contains(method)
-          ? liveItem(
-              method as String,
-              p,
-              i < 0 ? null : items[i],
-              itemId.toString(),
-            )
-          : item ??
-                {
-                  'id': itemId,
-                  'type': 'agentMessage',
-                  'text':
-                      '${i < 0 ? '' : items[i]['text'] ?? ''}${p['delta'] ?? ''}',
-                };
+      final previous = i < 0 ? null : items[i];
+      final Obj next;
+      if (incrementalItems.contains(method)) {
+        next = liveItem(method as String, p, previous, itemId.toString());
+      } else if (method == 'item/agentMessage/delta') {
+        next = {
+          ...?previous,
+          'id': itemId,
+          'type': 'agentMessage',
+          'status': previous?['status'] ?? 'inProgress',
+          'text': '${previous?['text'] ?? ''}${p['delta'] ?? ''}',
+        };
+      } else if (method == 'item/completed' &&
+          (item ?? previous)?['type'] == 'agentMessage') {
+        // Completion is authoritative even when the final snapshot omits
+        // status or still reports streaming. Keep explicit terminal states.
+        final Obj reply = item ?? previous!;
+        next = switch (status(reply)) {
+          null ||
+          'running' ||
+          'inProgress' ||
+          'pendingInit' => {...reply, 'status': 'completed'},
+          _ => reply,
+        };
+      } else if (item is Obj) {
+        next = item;
+      } else {
+        return;
+      }
       if (i < 0) {
         items.add(next);
       } else {

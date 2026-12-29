@@ -1,12 +1,14 @@
 import { chromium } from 'playwright';
 import { launchOptions } from './browser-runtime.mjs';
+import { installFixture } from './work-detail.e2e.mjs';
 
 const browser=await chromium.launch(launchOptions());
 const page=await browser.newPage({viewport:{width:1280,height:800},colorScheme:'dark'});
 const errors=[];
 page.on('pageerror',error=>errors.push(error.message));
 page.on('console',message=>{if(message.type()==='error'&&!message.text().includes('404'))errors.push(message.text())});
-await page.goto(process.env.CODEX_WEBUI_TEST_URL||'http://127.0.0.1:8899',{waitUntil:'networkidle'});
+if(process.env.CODEX_WEBUI_TEST_URL)await page.goto(process.env.CODEX_WEBUI_TEST_URL,{waitUntil:'networkidle'});
+else await (await installFixture())(page);
 await page.waitForFunction(()=>globalThis.__codexWebuiDebug);
 
 const reasoning=await page.evaluate(()=>{
@@ -67,7 +69,7 @@ const reloadPersistenceAfter=await page.evaluate(()=>{
   const group=document.querySelector('[data-agent-activity-group]'),summary=group?.querySelector('.activity-summary'),row=group?.querySelector('[data-item-id="reload-command-1"]'),output=row?.nextElementSibling;
   return{groupOpen:summary?.classList.contains('open')&&group?.querySelector('.activity-items')?.classList.contains('open'),itemExpanded:row?.getAttribute('aria-expanded'),outputVisible:output&&getComputedStyle(output).display!=='none',sidebarVisible:document.querySelector('#sidebar').getBoundingClientRect().width>0};
 });
-await page.screenshot({path:'/tmp/codex-webui-reload-state.png',fullPage:false});
+if(process.env.WORK_DETAIL_SHOTS)await page.screenshot({path:`${process.env.WORK_DETAIL_SHOTS}/reload-state.png`});
 
 const threadRestore=await page.evaluate(async()=>{
   const api=globalThis.__codexWebuiDebug,{state}=api,now=Date.now()/1000,cwd=state.config.defaultCwd;
@@ -102,11 +104,11 @@ console.log(JSON.stringify({reasoning,groupPersistence,reloadPersistenceBefore,r
 await browser.close();
 
 if(reasoning.started.text!=='Thinking'||!reasoning.started.visible||reasoning.started.hasLeadingIcon||reasoning.started.role!==null)throw new Error(`Reasoning must render immediately without a leading tool icon: ${JSON.stringify(reasoning)}`);
-if(reasoning.streaming.text!=='Thinking'||reasoning.streaming.output!=='Inspecting the source'||!reasoning.streaming.outputVisible||!reasoning.streaming.expanded)throw new Error(`Reasoning deltas must stream while thinking: ${JSON.stringify(reasoning.streaming)}`);
+if(reasoning.streaming.text!=='Thinking'||reasoning.streaming.output!=='Inspecting the source'||reasoning.streaming.outputVisible||reasoning.streaming.expanded)throw new Error(`Reasoning deltas must stay collapsed until requested: ${JSON.stringify(reasoning.streaming)}`);
 if(reasoning.completed.text!=='Thought'||reasoning.completed.hasLeadingIcon||!reasoning.completed.hasChevron||reasoning.completed.role!=='button'||reasoning.completed.expanded!=='false'||!reasoning.completed.outputHidden)throw new Error(`Completed reasoning must collapse to the native Thought disclosure: ${JSON.stringify(reasoning.completed)}`);
 if(!groupPersistence.firstOpen||groupPersistence.storageValue!=='open'||!groupPersistence.restoredOpen)throw new Error(`Activity group expansion must survive reconstruction: ${JSON.stringify(groupPersistence)}`);
 if(!reloadPersistenceBefore.groupOpen||reloadPersistenceBefore.itemExpanded!=='true'||reloadPersistenceBefore.groupStored!=='open'||reloadPersistenceBefore.itemStored!=='open'||!reloadPersistenceBefore.sidebarVisible)throw new Error(`Activity expansion must persist before reload: ${JSON.stringify(reloadPersistenceBefore)}`);
 if(!reloadPersistenceAfter.groupOpen||reloadPersistenceAfter.itemExpanded!=='true'||!reloadPersistenceAfter.outputVisible||!reloadPersistenceAfter.sidebarVisible)throw new Error(`Activity expansion and the persistent in-flow sidebar must survive a real reload: ${JSON.stringify(reloadPersistenceAfter)}`);
 if(threadRestore.activeId!=='remembered-thread'||threadRestore.storedId!=='remembered-thread'||threadRestore.heading!=='Remembered task'||threadRestore.selected!=='remembered-thread')throw new Error(`The selected thread must restore on bootstrap: ${JSON.stringify(threadRestore)}`);
-if(!sidebar.visible||Math.abs(sidebar.x)>1||sidebar.position!=='static'||sidebar.inert||sidebar.toggle||sidebar.backdrop)throw new Error(`The sidebar must remain an always-visible in-flow column: ${JSON.stringify(sidebar)}`);
+if(!sidebar.visible||Math.abs(sidebar.x)>1||sidebar.position!=='static'||sidebar.inert||!sidebar.toggle||sidebar.backdrop)throw new Error(`The sidebar must remain an always-visible in-flow column: ${JSON.stringify(sidebar)}`);
 if(errors.length)throw new Error(`Browser errors: ${errors.join('; ')}`);

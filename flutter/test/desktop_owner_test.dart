@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:codex_webui/bridge.dart';
+import 'package:codex_webui/preferences.dart';
 import 'package:codex_webui/session.dart' show Session;
 import 'package:codex_webui/workspace.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'scenario.dart';
 import 'session_extra_test.dart' show Native;
@@ -45,55 +48,268 @@ void main() {
     await t.pump(const Duration(milliseconds: 350));
   }
 
-  testWidgets(
-    'resume conflict offers only a confirmed next turn and shows queued',
-    (t) async {
-      api.handlers['thread/read'] = (_) => {
-        'thread': {...Scenario.main, 'desktopQueueAvailable': true},
-      };
-      api.handlers['thread/resume'] = (_) =>
-          throw Exception('-32600: thread a already has an active writer');
-      api.handlers['host/queue/add'] = (p) => {
+  Future<void> openShield(WidgetTester t) async {
+    await tap(t, find.byTooltip('完全访问'));
+    await tap(t, find.widgetWithText(ListTile, '完全访问'));
+  }
+
+  Future<void> refreshAfterIdle() async {
+    api.notify('thread/status/changed', {
+      'threadId': 'a',
+      'status': {'type': 'idle'},
+    });
+    await s.refresh();
+    expect(s.externalTurn, isFalse);
+  }
+
+  void ownedTurn({bool expired = false}) {
+    api.handlers['thread/read'] = (_) => {
+      'thread': {
+        ...full,
+        'webFullConfirmationRequired': expired,
+        'desktopQueueAvailable': true,
+        'webLiveReview': {'turnId': 'owned', 'full': true},
+      },
+    };
+    api.handlers['host/thread/live'] = (_) => {
+      'active': true,
+      'turn': {'id': 'owned'},
+    };
+  }
+
+  testWidgets('WebUI owner steers the exact turn then shows Stop', (t) async {
+    ownedTurn();
+    await compose(t);
+    try {
+      expect(s.ownsTurn, isTrue);
+      expect(s.needsFullConfirmation, isFalse);
+      expect(find.text('下一轮'), findsNothing);
+      await tap(t, find.byTooltip('追加指令'));
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(api.calls('turn/steer').single, {
         'threadId': 'a',
-        'status': 'queued',
-        'queuedSubmissionId': 'q1',
-        'clientUserMessageId': p['clientUserMessageId'],
-      };
+        'expectedTurnId': 'owned',
+        'input': [
+          {'type': 'text', 'text': 'next task'},
+        ],
+      });
+      expect(find.text('next task'), findsNothing);
+      await tap(t, find.byTooltip('停止'));
+      expect(api.calls('turn/interrupt').single['turnId'], 'owned');
+      expect(api.calls('host/access/confirm'), isEmpty);
+      expect(api.calls('host/queue/add'), isEmpty);
+      expect(api.calls('thread/resume'), isEmpty);
+      expect(api.calls('turn/start'), isEmpty);
+    } finally {
+      s.fresh();
+    }
+  });
+
+  testWidgets('pending approval blocks Steer by tap and Enter', (t) async {
+    ownedTurn();
+    api.handlers['host/pending'] = (_) => {
+      'data': [
+        {
+          'id': 1,
+          'method': 'item/commandExecution/requestApproval',
+          'params': {'threadId': 'a', 'turnId': 'owned'},
+        },
+      ],
+    };
+    await compose(t);
+    try {
+      expect(s.pending, isNotEmpty);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pump();
+      expect(api.calls('turn/steer'), isEmpty);
+      await tap(t, find.byTooltip('追加指令'));
+      expect(api.calls('turn/steer'), isEmpty);
+      expect(api.calls('host/queue/add'), isEmpty);
+      expect(find.text('next task'), findsOneWidget);
+    } finally {
+      s.fresh();
+    }
+  });
+
+  testWidgets('expired Steer cannot start a new turn before repaint', (
+    t,
+  ) async {
+    ownedTurn();
+    await compose(t);
+    try {
+      final steer = t.widget<IconButton>(
+        find.widgetWithIcon(IconButton, Icons.subdirectory_arrow_left),
+      );
+      api.notify('turn/completed', {
+        'threadId': 'a',
+        'turn': {'id': 'owned', 'status': 'completed'},
+      });
+      expect(s.turn, isNull);
+      steer.onPressed!();
+      await t.pump();
+      expect(api.calls('thread/resume'), isEmpty);
+      expect(api.calls('turn/start'), isEmpty);
+      expect(api.calls('turn/steer'), isEmpty);
+      expect(api.calls('host/queue/add'), isEmpty);
+      expect(find.text('next task'), findsOneWidget);
+    } finally {
+      s.fresh();
+    }
+  });
+
+  testWidgets(
+    'expired full access keeps the Steer draft until shield approval',
+    (t) async {
+      ownedTurn();
       await compose(t);
       try {
-        await tap(t, find.byTooltip('发送'));
-        expect(find.text('加入下一轮'), findsOneWidget);
-        expect(api.calls('host/queue/add'), isEmpty);
-        await tap(t, find.text('取消'));
-        expect(find.text('next task'), findsOneWidget);
-        expect(api.calls('host/queue/add'), isEmpty);
-        await tap(t, find.byTooltip('发送'));
-        await tap(t, find.text('加入下一轮'));
-        final p = api.calls('host/queue/add').single;
-        final uuid = p['clientUserMessageId'];
-        expect(
-          uuid,
-          matches(
-            r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
-          ),
-        );
-        expect(p, {
+        ownedTurn(expired: true);
+        api.bus.add({
+          'type': 'host/access/changed',
           'threadId': 'a',
-          'text': 'next task',
-          'accessMode': 'default',
-          'confirmed': true,
-          'clientUserMessageId': uuid,
+          'turnId': 'owned',
+          'mode': 'full-access',
+          'webFullConfirmationRequired': true,
         });
-        expect(api.calls('thread/resume'), hasLength(2));
-        expect(api.calls('turn/start'), isEmpty);
-        expect(find.text('next task'), findsNothing);
-        expect(find.textContaining('已排队'), findsOneWidget);
-        expect(s.turn, isNull);
+        await t.pump();
+        expect(s.needsFullConfirmation, isTrue);
+        await t.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tap(t, find.byTooltip('追加指令'));
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.textContaining('盾牌'), findsOneWidget);
+        expect(find.text('next task'), findsOneWidget);
+        expect(api.calls('host/access/confirm'), isEmpty);
+        expect(api.calls('turn/steer'), isEmpty);
+        expect(api.calls('host/queue/add'), isEmpty);
+        await tap(t, find.byIcon(Icons.shield_outlined));
+        await tap(t, find.widgetWithText(ListTile, '完全访问'));
+        expect(find.text('为此会话开启完全访问？'), findsOneWidget);
+        await tap(t, find.text('取消'));
+        expect(s.needsFullConfirmation, isTrue);
+        expect(api.calls('host/access/confirm'), isEmpty);
+        expect(find.text('next task'), findsOneWidget);
       } finally {
         s.fresh();
       }
     },
   );
+
+  testWidgets('rejected Steer never falls back to the queue', (t) async {
+    ownedTurn();
+    api.handlers['turn/steer'] = (_) => throw Exception('thread_active_writer');
+    await compose(t);
+    try {
+      await tap(t, find.byTooltip('追加指令'));
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('next task'), findsOneWidget);
+      expect(api.calls('turn/steer'), hasLength(1));
+      expect(api.calls('thread/resume'), isEmpty);
+      expect(api.calls('turn/start'), isEmpty);
+      expect(api.calls('host/queue/add'), isEmpty);
+    } finally {
+      s.fresh();
+    }
+  });
+
+  testWidgets('narrow external chat shows Queue; stale tap cannot send', (
+    t,
+  ) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(320, 600);
+    addTearDown(t.view.reset);
+    SharedPreferences.setMockInitialValues({'codex.ui.language': 'en'});
+    final prefs = await Preferences.load();
+    addTearDown(prefs.dispose);
+    api.handlers['thread/read'] = (_) => {
+      'thread': {
+        ...Scenario.main,
+        'desktopQueueAvailable': true,
+        'webExternalActive': true,
+      },
+    };
+    await s.open(Scenario.main);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Workspace(session: s, prefs: prefs),
+      ),
+    );
+    try {
+      await t.enterText(draft, 'next task');
+      await t.pump();
+      expect(find.byTooltip('Send'), findsNothing);
+      expect(find.byTooltip('Steer'), findsNothing);
+      final queue = t.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Queue'),
+      );
+      api.notify('thread/status/changed', {
+        'threadId': 'a',
+        'status': {'type': 'idle'},
+      });
+      expect(s.externalTurn, isFalse);
+      queue.onPressed!();
+      await t.pump();
+      expect(find.byTooltip('Send'), findsOneWidget);
+      expect(find.text('next task'), findsOneWidget);
+      expect(api.calls('thread/resume'), isEmpty);
+      expect(api.calls('host/queue/add'), isEmpty);
+    } finally {
+      s.fresh();
+    }
+  });
+
+  testWidgets('resume conflict keeps the draft until an explicit next-turn tap', (
+    t,
+  ) async {
+    api.handlers['thread/read'] = (_) => {
+      'thread': {...Scenario.main, 'desktopQueueAvailable': true},
+    };
+    api.handlers['thread/resume'] = (_) =>
+        throw Exception('-32600: thread a already has an active writer');
+    api.handlers['host/queue/add'] = (p) => {
+      'threadId': 'a',
+      'status': 'queued',
+      'queuedSubmissionId': 'q1',
+      'clientUserMessageId': p['clientUserMessageId'],
+    };
+    await compose(t);
+    try {
+      await tap(t, find.byTooltip('发送'));
+      expect(s.externalTurn, isTrue);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.byTooltip('发送'), findsNothing);
+      expect(find.byTooltip('追加指令'), findsNothing);
+      expect(find.text('下一轮'), findsOneWidget);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pump();
+      expect(find.text('next task'), findsOneWidget);
+      expect(api.calls('host/queue/add'), isEmpty);
+      await tap(t, find.text('下一轮'));
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(api.calls('turn/steer'), isEmpty);
+      final p = api.calls('host/queue/add').single;
+      final uuid = p['clientUserMessageId'];
+      expect(
+        uuid,
+        matches(
+          r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+        ),
+      );
+      expect(p, {
+        'threadId': 'a',
+        'text': 'next task',
+        'accessMode': 'default',
+        'confirmed': true,
+        'clientUserMessageId': uuid,
+      });
+      expect(api.calls('thread/resume'), hasLength(1));
+      expect(api.calls('turn/start'), isEmpty);
+      expect(find.text('next task'), findsNothing);
+      expect(find.textContaining('已排队'), findsOneWidget);
+      expect(s.turn, isNull);
+    } finally {
+      s.fresh();
+    }
+  });
 
   testWidgets(
     'desktop live text can queue, not steer or stop; lower access targets next turn',
@@ -124,9 +340,19 @@ void main() {
           'reviewer': 'auto_review',
         });
         expect(s.needsFullConfirmation, isFalse);
-        await tap(t, find.byTooltip('发送'));
+        expect(find.byTooltip('发送'), findsNothing);
+        expect(find.text('下一轮'), findsOneWidget);
+        await t.showKeyboard(draft);
+        await t.sendKeyEvent(LogicalKeyboardKey.enter);
+        await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await t.sendKeyEvent(LogicalKeyboardKey.enter);
+        await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await t.pump();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.text('next task'), findsOneWidget);
         expect(api.calls('host/queue/add'), isEmpty);
-        await tap(t, find.text('加入下一轮'));
+        await tap(t, find.text('下一轮'));
+        expect(find.byType(AlertDialog), findsNothing);
         expect(
           api.calls('host/queue/add').single['accessMode'],
           'guardian-approvals',
@@ -157,6 +383,8 @@ void main() {
       expect(s.ownsTurn, isFalse);
       expect(s.externalTurn, isTrue);
       expect(find.byTooltip('追加指令'), findsNothing);
+      expect(find.byTooltip('发送'), findsNothing);
+      expect(find.text('下一轮'), findsNothing);
       expect(t.widget<TextField>(draft).decoration!.hintText, '其他客户端正在执行此轮');
       api.handlers['host/thread/live'] = (_) => {'active': false};
       api.handlers['thread/turns/list'] = (_) => {
@@ -239,12 +467,12 @@ void main() {
       await compose(t);
       try {
         await tap(t, find.byTooltip('发送'));
-        await tap(t, find.text('加入下一轮'));
+        await tap(t, find.text('下一轮'));
         expect(find.text('next task'), findsOneWidget);
         expect(find.textContaining('已排队'), findsNothing);
         expect(s.error, 'Refresh before sending again');
         api.handlers.remove('thread/resume');
-        await s.refresh();
+        await refreshAfterIdle();
         await t.pump();
         expect(find.text('next task'), findsOneWidget);
         expect(api.calls('turn/start'), isEmpty);
@@ -297,11 +525,13 @@ void main() {
         await compose(t);
         try {
           await tap(t, find.byTooltip('发送'));
-          await tap(t, find.text('加入下一轮'));
+          await tap(t, find.text('下一轮'));
           expect(find.text('next task'), findsOneWidget);
           expect(find.textContaining('已排队'), findsNothing);
           expect(s.error, contains('核对'));
-          await s.refresh();
+          await tap(t, find.text('下一轮'));
+          expect(api.calls('host/queue/add'), hasLength(1));
+          await refreshAfterIdle();
           await t.pump();
           await tap(t, find.byTooltip('发送'));
           expect(find.byType(AlertDialog), findsNothing);
@@ -559,7 +789,7 @@ void main() {
       api.handlers['host/access/confirm'] = (_) => held.future;
       await compose(t);
       try {
-        await tap(t, find.byTooltip('发送'));
+        await openShield(t);
         await tap(t, find.text('开启完全访问'));
         api.handlers['thread/read'] = (_) => {
           'thread': {...full, 'webFullConfirmationRequired': false},
@@ -632,7 +862,7 @@ void main() {
   );
 
   testWidgets(
-    'native full queue requires two separate decisions, and a matching confirmation receipt',
+    'full queue waits for explicit shield authorization and a matching receipt',
     (t) async {
       api.handlers['thread/read'] = (_) => {
         'thread': {
@@ -653,7 +883,14 @@ void main() {
       };
       await compose(t);
       try {
-        await tap(t, find.byTooltip('发送'));
+        await tap(t, find.text('下一轮'));
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.textContaining('盾牌'), findsOneWidget);
+        expect(api.calls('host/access/confirm'), isEmpty);
+        expect(api.calls('host/queue/add'), isEmpty);
+        expect(find.text('next task'), findsOneWidget);
+        await tap(t, find.byTooltip('完全访问'));
+        await tap(t, find.widgetWithText(ListTile, '完全访问'));
         await tap(t, find.text('开启完全访问'));
         expect(api.calls('host/queue/add'), isEmpty);
         expect(find.text('next task'), findsOneWidget);
@@ -663,10 +900,13 @@ void main() {
           'mode': 'full-access',
           'status': 'deferred',
         };
-        await tap(t, find.byTooltip('发送'));
+        await tap(t, find.byTooltip('完全访问'));
+        await tap(t, find.widgetWithText(ListTile, '完全访问'));
         await tap(t, find.text('开启完全访问'));
+        expect(s.needsFullConfirmation, isFalse);
         expect(api.calls('host/queue/add'), isEmpty);
-        await tap(t, find.text('加入下一轮'));
+        await tap(t, find.text('下一轮'));
+        expect(find.byType(AlertDialog), findsNothing);
         expect(api.calls('host/queue/add').single['accessMode'], 'full-access');
         expect(api.calls('thread/resume'), isEmpty);
         expect(api.calls('turn/start'), isEmpty);
@@ -694,18 +934,26 @@ void main() {
         expect(find.byTooltip('完全访问'), findsOneWidget);
         expect(api.calls('host/access/confirm'), isEmpty);
         await tap(t, find.byTooltip('发送'));
+        await t.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(api.calls('host/access/confirm'), isEmpty);
+        expect(find.text('next task'), findsOneWidget);
+        await openShield(t);
         expect(find.text('为此会话开启完全访问？'), findsOneWidget);
         expect(api.calls('thread/resume'), isEmpty);
         await tap(t, find.text('取消'));
         expect(find.text('next task'), findsOneWidget);
         expect(api.calls('host/access/confirm'), isEmpty);
         await expectLater(s.send('bypass'), throwsStateError);
-        await tap(t, find.byTooltip('发送'));
+        await openShield(t);
         await tap(t, find.text('开启完全访问'));
         expect(api.calls('host/access/confirm').single, {
           'threadId': 'a',
           'confirmed': true,
         });
+        expect(api.calls('turn/start'), isEmpty);
+        await tap(t, find.byTooltip('发送'));
+        expect(find.byType(AlertDialog), findsNothing);
         expect(api.calls('turn/start').single['accessMode'], 'full-access');
         await s.send('follow-up');
         expect(api.calls('turn/steer'), hasLength(1));
@@ -783,7 +1031,7 @@ void main() {
     api.handlers['thread/read'] = (_) => {'thread': full};
     await compose(t);
     try {
-      await tap(t, find.byTooltip('发送'));
+      await openShield(t);
       api.bus.add({
         'type': 'host/reviewer/changed',
         'threadId': 'a',
